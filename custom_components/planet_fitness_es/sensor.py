@@ -1,0 +1,545 @@
+"""Sensor entities for Planet Fitness España."""
+
+from __future__ import annotations
+
+from datetime import date, datetime
+from typing import Any, ClassVar
+
+from homeassistant.components.sensor import (
+    SensorDeviceClass,
+    SensorEntity,
+    SensorStateClass,
+)
+from homeassistant.const import PERCENTAGE, EntityCategory
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+
+from .coordinator import (
+    AttendanceCoordinator,
+    BookingsCoordinator,
+    ClubCoordinator,
+    CoursesCoordinator,
+    CutsCoordinator,
+    PlanetFitnessConfigEntry,
+)
+from .entity import PlanetFitnessEntity
+from .hours import build_club_hours
+from .models import (
+    BenefitAvailability,
+    OccupancyLevel,
+    SlotAvailabilityStatus,
+    parse_zone,
+)
+
+
+async def async_setup_entry(
+    hass: HomeAssistant,
+    entry: PlanetFitnessConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
+) -> None:
+    """Set up Planet Fitness España sensor entities."""
+    runtime = entry.runtime_data
+    entities: list[SensorEntity] = [
+        ClubOccupancyPercentSensor(runtime.club, entry),
+        ClubOccupancyLevelSensor(runtime.club, entry),
+        ClubActiveCheckinsSensor(runtime.club, entry),
+        ClubNextHoursChangeSensor(runtime.club, entry),
+        ClubTodayHoursSensor(runtime.club, entry),
+        ClubNextClassSensor(runtime.courses, entry),
+        CutsLastUpdateSensor(runtime.cuts, entry),
+    ]
+
+    benefit_ids = sorted((runtime.cuts.data or {}).keys()) or list(
+        runtime.cuts.benefit_ids
+    )
+    for benefit_id in benefit_ids:
+        entities.extend(
+            [
+                CutsNextSlotSensor(runtime.cuts, entry, benefit_id),
+                CutsSlotCountSensor(runtime.cuts, entry, benefit_id),
+                CutsStatusSensor(runtime.cuts, entry, benefit_id),
+            ]
+        )
+
+    if runtime.bookings is not None:
+        entities.extend(
+            [
+                MemberNextBookingSensor(runtime.bookings, entry),
+                MemberBookingsCountSensor(runtime.bookings, entry),
+            ]
+        )
+
+    if runtime.attendance is not None:
+        entities.extend(
+            [
+                AttendanceVisits30dSensor(runtime.attendance, entry),
+                AttendanceVisitsYearSensor(runtime.attendance, entry),
+                AttendanceWeeklyStreakSensor(runtime.attendance, entry),
+                AttendanceLastVisitSensor(runtime.attendance, entry),
+            ]
+        )
+
+    async_add_entities(entities)
+
+
+class _CutsBenefitSensor(PlanetFitnessEntity, SensorEntity):
+    """Base sensor for one monitored PF Cuts service."""
+
+    def __init__(
+        self,
+        coordinator: CutsCoordinator,
+        entry: PlanetFitnessConfigEntry,
+        benefit_id: int,
+        suffix: str,
+    ) -> None:
+        super().__init__(coordinator, entry, f"benefit_{benefit_id}_{suffix}")
+        self._benefit_id = benefit_id
+
+    @property
+    def _availability(self) -> BenefitAvailability | None:
+        data = self.coordinator.data
+        if not isinstance(data, dict):
+            return None
+        return data.get(self._benefit_id)
+
+    @property
+    def available(self) -> bool:
+        return super().available and self._availability is not None
+
+    @property
+    def _service_label(self) -> str:
+        avail = self._availability
+        return avail.benefit_name if avail else f"Servicio {self._benefit_id}"
+
+
+class CutsNextSlotSensor(_CutsBenefitSensor):
+    """Timestamp of the next available PF Cuts appointment slot."""
+
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_translation_key = "cuts_next_slot"
+
+    def __init__(
+        self,
+        coordinator: CutsCoordinator,
+        entry: PlanetFitnessConfigEntry,
+        benefit_id: int,
+    ) -> None:
+        super().__init__(coordinator, entry, benefit_id, "next_slot")
+        self._attr_translation_placeholders = {"service": self._service_label}
+
+    @property
+    def native_value(self) -> datetime | None:
+        avail = self._availability
+        if not avail or not avail.next_available_slot:
+            return None
+        return avail.next_available_slot.start
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        avail = self._availability
+        if not avail:
+            return {}
+        return {
+            "service_name": avail.benefit_name,
+            "benefit_id": avail.benefit_id,
+            "status": avail.status.value,
+            "slots_in_window": len(avail.slots),
+            "horizon_days": avail.horizon_days,
+            "duration_minutes": avail.duration_minutes,
+            "booking_portal_link": avail.booking_url,
+            "next_slots": [
+                {
+                    "start": s.start.isoformat(),
+                    "end": s.end.isoformat(),
+                    "resource_ids": list(s.resource_ids),
+                }
+                for s in avail.slots[:10]
+            ],
+            "last_successful_update": (
+                self.coordinator.last_successful_update.isoformat()
+                if self.coordinator.last_successful_update
+                else None
+            ),
+        }
+
+
+class CutsSlotCountSensor(_CutsBenefitSensor):
+    """Number of available PF Cuts slots in the configured horizon."""
+
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_translation_key = "cuts_slot_count"
+
+    def __init__(
+        self,
+        coordinator: CutsCoordinator,
+        entry: PlanetFitnessConfigEntry,
+        benefit_id: int,
+    ) -> None:
+        super().__init__(coordinator, entry, benefit_id, "slot_count")
+        self._attr_translation_placeholders = {"service": self._service_label}
+
+    @property
+    def native_value(self) -> int | None:
+        avail = self._availability
+        if not avail:
+            return None
+        return len(avail.slots)
+
+
+class CutsStatusSensor(_CutsBenefitSensor):
+    """Explicit state classification for PF Cuts agenda availability."""
+
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options: ClassVar[list[str]] = [s.value for s in SlotAvailabilityStatus]
+    _attr_translation_key = "cuts_status"
+
+    def __init__(
+        self,
+        coordinator: CutsCoordinator,
+        entry: PlanetFitnessConfigEntry,
+        benefit_id: int,
+    ) -> None:
+        super().__init__(coordinator, entry, benefit_id, "status")
+        self._attr_translation_placeholders = {"service": self._service_label}
+
+    @property
+    def native_value(self) -> str | None:
+        avail = self._availability
+        return avail.status.value if avail else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        avail = self._availability
+        if not avail:
+            return {}
+        return {
+            "service_name": avail.benefit_name,
+            "booking_portal_link": avail.booking_url,
+            "usable": avail.usable,
+        }
+
+
+class CutsLastUpdateSensor(PlanetFitnessEntity, SensorEntity):
+    """Diagnostic timestamp of the last successful PF Cuts check."""
+
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_translation_key = "cuts_last_update"
+
+    def __init__(
+        self, coordinator: CutsCoordinator, entry: PlanetFitnessConfigEntry
+    ) -> None:
+        super().__init__(coordinator, entry, "cuts_last_update")
+
+    @property
+    def native_value(self) -> datetime | None:
+        return self.coordinator.last_successful_update
+
+
+class ClubOccupancyPercentSensor(PlanetFitnessEntity, SensorEntity):
+    """Current club occupancy percentage (only when revealed by the club)."""
+
+    _attr_native_unit_of_measurement = PERCENTAGE
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_translation_key = "club_occupancy_percent"
+
+    def __init__(
+        self, coordinator: ClubCoordinator, entry: PlanetFitnessConfigEntry
+    ) -> None:
+        super().__init__(coordinator, entry, "occupancy_percent")
+
+    @property
+    def native_value(self) -> int | None:
+        snap = self.coordinator.data
+        if not snap or not snap.occupancy.revealed:
+            return None
+        return snap.occupancy.current_percentage
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        snap = self.coordinator.data
+        if not snap:
+            return {}
+        occ = snap.occupancy
+        return {
+            "revealed": occ.revealed,
+            "level": occ.level.value,
+            "today_hourly": [
+                {
+                    "hour": h.hour,
+                    "percentage": h.percentage,
+                    "current": h.is_current,
+                }
+                for h in occ.today_hourly
+            ],
+            "historic_days_available": sorted(occ.historic_weekday_hourly.keys()),
+            "last_successful_update": (
+                self.coordinator.last_successful_update.isoformat()
+                if self.coordinator.last_successful_update
+                else None
+            ),
+        }
+
+
+class ClubOccupancyLevelSensor(PlanetFitnessEntity, SensorEntity):
+    """Club occupancy category (low/normal/high/not_published)."""
+
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options: ClassVar[list[str]] = [lvl.value for lvl in OccupancyLevel]
+    _attr_translation_key = "club_occupancy_level"
+
+    def __init__(
+        self, coordinator: ClubCoordinator, entry: PlanetFitnessConfigEntry
+    ) -> None:
+        super().__init__(coordinator, entry, "occupancy_level")
+
+    @property
+    def native_value(self) -> str | None:
+        snap = self.coordinator.data
+        return snap.occupancy.level.value if snap else None
+
+
+class ClubActiveCheckinsSensor(PlanetFitnessEntity, SensorEntity):
+    """Active check-ins count when explicitly published by the club."""
+
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_entity_registry_enabled_default = False
+    _attr_translation_key = "club_active_checkins"
+
+    def __init__(
+        self, coordinator: ClubCoordinator, entry: PlanetFitnessConfigEntry
+    ) -> None:
+        super().__init__(coordinator, entry, "active_checkins")
+
+    @property
+    def native_value(self) -> int | None:
+        snap = self.coordinator.data
+        if not snap or not snap.occupancy.revealed:
+            return None
+        return snap.occupancy.active_checkins
+
+
+class ClubTodayHoursSensor(PlanetFitnessEntity, SensorEntity):
+    """Club opening hours for today in the club's local timezone."""
+
+    _attr_translation_key = "club_today_hours"
+
+    def __init__(
+        self, coordinator: ClubCoordinator, entry: PlanetFitnessConfigEntry
+    ) -> None:
+        super().__init__(coordinator, entry, "today_hours")
+
+    @property
+    def native_value(self) -> str | None:
+        snap = self.coordinator.data
+        if not snap:
+            return None
+        tz = parse_zone(snap.detail.zone_id)
+        hours = build_club_hours(
+            snap.detail.opening_hours, snap.detail.closing_periods
+        )
+        windows = hours.today_windows(datetime.now(tz).date())
+        return ", ".join(windows) if windows else "closed"
+
+
+class ClubNextHoursChangeSensor(PlanetFitnessEntity, SensorEntity):
+    """Timestamp of the next club open/close transition."""
+
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_translation_key = "club_next_hours_change"
+
+    def __init__(
+        self, coordinator: ClubCoordinator, entry: PlanetFitnessConfigEntry
+    ) -> None:
+        super().__init__(coordinator, entry, "next_hours_change")
+
+    @property
+    def native_value(self) -> datetime | None:
+        snap = self.coordinator.data
+        if not snap:
+            return None
+        tz = parse_zone(snap.detail.zone_id)
+        hours = build_club_hours(
+            snap.detail.opening_hours, snap.detail.closing_periods
+        )
+        return hours.next_change(datetime.now(tz))
+
+
+class ClubNextClassSensor(PlanetFitnessEntity, SensorEntity):
+    """Start timestamp of the next upcoming group class at the club."""
+
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_translation_key = "club_next_class"
+
+    def __init__(
+        self, coordinator: CoursesCoordinator, entry: PlanetFitnessConfigEntry
+    ) -> None:
+        super().__init__(coordinator, entry, "next_class")
+
+    def _next_session(self):
+        sessions = self.coordinator.data or []
+        now = datetime.now(parse_zone(self.coordinator.zone_id))
+        for session in sessions:
+            if not session.canceled and session.end > now:
+                return session
+        return None
+
+    @property
+    def native_value(self) -> datetime | None:
+        session = self._next_session()
+        return session.start if session else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        session = self._next_session()
+        if not session:
+            return {"upcoming_classes_count": 0}
+        now = datetime.now(parse_zone(self.coordinator.zone_id))
+        upcoming = [
+            s for s in (self.coordinator.data or []) if not s.canceled and s.end > now
+        ]
+        return {
+            "class_name": session.name,
+            "course_id": session.course_id,
+            "end": session.end.isoformat(),
+            "booked_participants": session.booked_participants,
+            "max_participants": session.max_participants,
+            "waiting_list_active": session.waiting_list_active,
+            "upcoming_classes_count": len(upcoming),
+        }
+
+
+class MemberNextBookingSensor(PlanetFitnessEntity, SensorEntity):
+    """Start timestamp of the member's next upcoming booking."""
+
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_translation_key = "member_next_booking"
+
+    def __init__(
+        self, coordinator: BookingsCoordinator, entry: PlanetFitnessConfigEntry
+    ) -> None:
+        super().__init__(coordinator, entry, "next_booking")
+
+    def _next_booking(self):
+        bookings = self.coordinator.data or []
+        now = datetime.now(parse_zone(self.coordinator.zone_id))
+        for booking in bookings:
+            if booking.end > now:
+                return booking
+        return None
+
+    @property
+    def native_value(self) -> datetime | None:
+        booking = self._next_booking()
+        return booking.start if booking else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        booking = self._next_booking()
+        if not booking:
+            return {}
+        return {
+            "title": booking.title,
+            "item_type": booking.item_type,
+            "end": booking.end.isoformat(),
+            "status": booking.status,
+            "club_name": booking.studio_name,
+        }
+
+
+class MemberBookingsCountSensor(PlanetFitnessEntity, SensorEntity):
+    """Count of the member's upcoming bookings."""
+
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_translation_key = "member_bookings_count"
+
+    def __init__(
+        self, coordinator: BookingsCoordinator, entry: PlanetFitnessConfigEntry
+    ) -> None:
+        super().__init__(coordinator, entry, "bookings_count")
+
+    @property
+    def native_value(self) -> int:
+        bookings = self.coordinator.data or []
+        now = datetime.now(parse_zone(self.coordinator.zone_id))
+        return sum(1 for b in bookings if b.end > now)
+
+
+class _AttendanceSensor(PlanetFitnessEntity, SensorEntity):
+    """Optional privacy-sensitive attendance sensor (disabled by default)."""
+
+    _attr_entity_registry_enabled_default = False
+
+    def __init__(
+        self,
+        coordinator: AttendanceCoordinator,
+        entry: PlanetFitnessConfigEntry,
+        suffix: str,
+    ) -> None:
+        super().__init__(coordinator, entry, f"attendance_{suffix}")
+
+
+class AttendanceVisits30dSensor(_AttendanceSensor):
+    """Number of gym check-ins in the last 30 days."""
+
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_translation_key = "attendance_visits_30d"
+
+    def __init__(
+        self, coordinator: AttendanceCoordinator, entry: PlanetFitnessConfigEntry
+    ) -> None:
+        super().__init__(coordinator, entry, "visits_30d")
+
+    @property
+    def native_value(self) -> int | None:
+        return self.coordinator.data.visits_30_days if self.coordinator.data else None
+
+
+class AttendanceVisitsYearSensor(_AttendanceSensor):
+    """Number of gym check-ins in the current calendar year."""
+
+    _attr_state_class = SensorStateClass.TOTAL_INCREASING
+    _attr_translation_key = "attendance_visits_year"
+
+    def __init__(
+        self, coordinator: AttendanceCoordinator, entry: PlanetFitnessConfigEntry
+    ) -> None:
+        super().__init__(coordinator, entry, "visits_year")
+
+    @property
+    def native_value(self) -> int | None:
+        return self.coordinator.data.visits_year if self.coordinator.data else None
+
+
+class AttendanceWeeklyStreakSensor(_AttendanceSensor):
+    """Consecutive ISO weeks with at least one gym check-in."""
+
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_translation_key = "attendance_weekly_streak"
+
+    def __init__(
+        self, coordinator: AttendanceCoordinator, entry: PlanetFitnessConfigEntry
+    ) -> None:
+        super().__init__(coordinator, entry, "weekly_streak")
+
+    @property
+    def native_value(self) -> int | None:
+        return (
+            self.coordinator.data.current_week_streak if self.coordinator.data else None
+        )
+
+
+class AttendanceLastVisitSensor(_AttendanceSensor):
+    """Date of the most recent recorded gym check-in."""
+
+    _attr_device_class = SensorDeviceClass.DATE
+    _attr_translation_key = "attendance_last_visit"
+
+    def __init__(
+        self, coordinator: AttendanceCoordinator, entry: PlanetFitnessConfigEntry
+    ) -> None:
+        super().__init__(coordinator, entry, "last_visit")
+
+    @property
+    def native_value(self) -> date | None:
+        return self.coordinator.data.last_visit_date if self.coordinator.data else None

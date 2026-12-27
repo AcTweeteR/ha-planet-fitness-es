@@ -1,0 +1,156 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Planet Fitness España",
+        "description": "Elige si quieres conectar en modo club público (sin credenciales) o con tu cuenta de socio de miembro.planetfitness.es.",
+        "data": {
+          "auth_mode": "Modo de conexión"
+        }
+      },
+      "credentials": {
+        "title": "Cuenta de socio",
+        "description": "Inicia sesión con tu cuenta de Planet Fitness España. Las credenciales solo se envían por HTTPS verificado a miembro.planetfitness.es.",
+        "data": {
+          "email": "Correo electrónico",
+          "password": "Contraseña"
+        }
+      },
+      "club": {
+        "title": "Seleccionar club",
+        "description": "Elige el club de Planet Fitness España que quieres supervisar.",
+        "data": {
+          "studio_id": "Club"
+        }
+      },
+      "services": {
+        "title": "Seleccionar servicios de cita",
+        "description": "Elige los servicios reservables (como PF Cuts) que quieres vigilar en este club.",
+        "data": {
+          "benefit_ids": "Servicios supervisados"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Reautenticar Planet Fitness España",
+        "description": "Tu sesión o credenciales han caducado. Vuelve a iniciar sesión para recuperar el acceso a miembro.planetfitness.es.",
+        "data": {
+          "email": "Correo electrónico",
+          "password": "Contraseña"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "No se pudo conectar con miembro.planetfitness.es.",
+      "invalid_auth": "Correo o contraseña incorrectos.",
+      "forbidden": "El portal ha denegado el acceso a esta cuenta.",
+      "invalid_club": "No se pudo validar el club seleccionado.",
+      "wrong_account": "Las credenciales pertenecen a una cuenta distinta a la configurada.",
+      "unknown": "Error inesperado durante la validación."
+    },
+    "abort": {
+      "already_configured": "Este club o cuenta de socio ya está configurado.",
+      "cannot_connect": "No se pudieron cargar los clubes desde miembro.planetfitness.es.",
+      "reauth_successful": "Reautenticación completada correctamente.",
+      "reconfigure_successful": "Configuración actualizada.",
+      "wrong_account": "La configuración no coincide con la cuenta o club original."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Opciones de Planet Fitness España",
+        "description": "Ajusta las frecuencias de consulta, el horizonte de búsqueda de PF Cuts y las opciones de cuenta de socio.",
+        "data": {
+          "cuts_scan_interval": "Intervalo de consulta de PF Cuts",
+          "horizon_days": "Horizonte de búsqueda de PF Cuts (días)",
+          "club_scan_interval": "Intervalo de club y aforo",
+          "courses_scan_interval": "Intervalo de clases",
+          "bookings_scan_interval": "Intervalo de Mis reservas",
+          "allow_booking_writes": "Permitir reservas y cancelaciones",
+          "enable_attendance": "Activar historial de asistencia (datos sensibles)"
+        }
+      }
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "club_open": {
+        "name": "Club abierto"
+      },
+      "cuts_available": {
+        "name": "{service} disponible"
+      }
+    },
+    "calendar": {
+      "club_classes": {
+        "name": "Clases del club"
+      },
+      "member_bookings": {
+        "name": "Mis reservas"
+      }
+    },
+    "sensor": {
+      "cuts_next_slot": {
+        "name": "Próximo hueco {service}"
+      },
+      "cuts_slot_count": {
+        "name": "Huecos disponibles {service}"
+      },
+      "cuts_status": {
+        "name": "Estado agenda {service}",
+        "state": {
+          "available": "Disponible",
+          "no_slots": "Sin huecos en la ventana",
+          "agenda_not_published": "Agenda no publicada",
+          "club_closed": "Club cerrado",
+          "service_not_included": "No incluido en la membresía"
+        }
+      },
+      "cuts_last_update": {
+        "name": "Última comprobación correcta PF Cuts"
+      },
+      "club_occupancy_percent": {
+        "name": "Aforo actual"
+      },
+      "club_occupancy_level": {
+        "name": "Nivel de ocupación",
+        "state": {
+          "low": "Bajo",
+          "normal": "Normal",
+          "high": "Alto",
+          "not_published": "No publicado por el club"
+        }
+      },
+      "club_active_checkins": {
+        "name": "Entradas activas"
+      },
+      "club_today_hours": {
+        "name": "Horario de hoy"
+      },
+      "club_next_hours_change": {
+        "name": "Próxima apertura o cierre"
+      },
+      "club_next_class": {
+        "name": "Próxima clase"
+      },
+      "member_next_booking": {
+        "name": "Próxima reserva"
+      },
+      "member_bookings_count": {
+        "name": "Reservas próximas"
+      },
+      "attendance_visits_30d": {
+        "name": "Visitas (últimos 30 días)"
+      },
+      "attendance_visits_year": {
+        "name": "Visitas (este año)"
+      },
+      "attendance_weekly_streak": {
+        "name": "Racha semanal de visitas"
+      },
+      "attendance_last_visit": {
+        "name": "Última visita"
+      }
+    }
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "domain": "planet_fitness_es",
+  "name": "Planet Fitness España",
+  "categories": [
+    "health_wellbeing",
+    "productivity_information.calendars_todos"
+  ],
+  "codeowners": [
+    "@AcTweeteR"
+  ],
+  "config_flow": true,
+  "connectivity": [
+    "cloud"
+  ],
+  "documentation": "https://github.com/AcTweeteR/ha-planet-fitness-es",
+  "integration_type": "service",
+  "iot_class": "cloud_polling",
+  "issue_tracker": "https://github.com/AcTweeteR/ha-planet-fitness-es/issues",
+  "requirements": [],
+  "version": "0.1.0"
+}
