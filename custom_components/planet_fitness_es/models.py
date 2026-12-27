@@ -5,12 +5,19 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time
 from enum import StrEnum
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .const import DEFAULT_TIMEZONE, PORTAL_ALLOWED_HOST, PORTAL_BASE_URL
+from .const import (
+    ALL_WEEKDAYS,
+    DEFAULT_CUTS_TIME_FROM,
+    DEFAULT_CUTS_TIME_TO,
+    DEFAULT_TIMEZONE,
+    PORTAL_ALLOWED_HOST,
+    PORTAL_BASE_URL,
+)
 
 _ZONED_DT_RE = re.compile(r"^(.+?)(?:\[([^\]]+)\])?$")
 
@@ -183,6 +190,51 @@ class AppointmentSlot:
 
 
 @dataclass(frozen=True)
+class SlotFilter:
+    """Weekday and local time-of-day filter for PF Cuts slots and alerts."""
+
+    weekdays: tuple[str, ...] = ALL_WEEKDAYS
+    time_from: str = DEFAULT_CUTS_TIME_FROM
+    time_to: str = DEFAULT_CUTS_TIME_TO
+
+    @property
+    def is_active(self) -> bool:
+        return (
+            set(self.weekdays) != set(ALL_WEEKDAYS)
+            or self.time_from != DEFAULT_CUTS_TIME_FROM
+            or self.time_to != DEFAULT_CUTS_TIME_TO
+        )
+
+    def matches(self, slot: AppointmentSlot) -> bool:
+        day_code = ALL_WEEKDAYS[slot.start.weekday()]
+        if day_code not in self.weekdays:
+            return False
+        t_from = _parse_hhmm(self.time_from, time(0, 0))
+        t_to = _parse_hhmm(self.time_to, time(23, 59))
+        slot_t = slot.start.time().replace(second=0, microsecond=0)
+        return t_from <= slot_t <= t_to
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "active": self.is_active,
+            "weekdays": list(self.weekdays),
+            "time_from": self.time_from,
+            "time_to": self.time_to,
+        }
+
+
+def _parse_hhmm(raw: str, fallback: time) -> time:
+    parts = raw.strip().split(":")
+    if len(parts) < 2:
+        return fallback
+    try:
+        hour, minute = int(parts[0]), int(parts[1])
+        return time(hour, minute)
+    except ValueError:
+        return fallback
+
+
+@dataclass(frozen=True)
 class BenefitAvailability:
     """Availability snapshot for one single-appointment benefit in one club."""
 
@@ -199,6 +251,8 @@ class BenefitAvailability:
     cost_amount: float | None = None
     cost_currency: str | None = None
     checked_at: datetime | None = None
+    total_unfiltered_slots: int | None = None
+    active_filter: dict[str, object] | None = None
 
     @property
     def available(self) -> bool:

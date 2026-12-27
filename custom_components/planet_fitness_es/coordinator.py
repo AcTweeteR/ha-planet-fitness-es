@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -21,6 +22,7 @@ from .api import (
     PlanetFitnessRateLimitError,
 )
 from .const import (
+    ALL_WEEKDAYS,
     AUTH_MODE_MEMBER,
     CONF_AUTH_MODE,
     CONF_BENEFIT_IDS,
@@ -28,6 +30,9 @@ from .const import (
     CONF_CLUB_SCAN_INTERVAL,
     CONF_COURSES_SCAN_INTERVAL,
     CONF_CUTS_SCAN_INTERVAL,
+    CONF_CUTS_TIME_FROM,
+    CONF_CUTS_TIME_TO,
+    CONF_CUTS_WEEKDAYS,
     CONF_ENABLE_ATTENDANCE,
     CONF_HORIZON_DAYS,
     CONF_STUDIO_ID,
@@ -38,6 +43,8 @@ from .const import (
     DEFAULT_CLUB_SCAN_INTERVAL,
     DEFAULT_COURSES_SCAN_INTERVAL,
     DEFAULT_CUTS_SCAN_INTERVAL,
+    DEFAULT_CUTS_TIME_FROM,
+    DEFAULT_CUTS_TIME_TO,
     DEFAULT_HORIZON_DAYS,
     DEFAULT_TIMEZONE,
     DOMAIN,
@@ -49,6 +56,15 @@ from .models import (
     ClubSnapshot,
     CourseSession,
     MemberBooking,
+    SlotAvailabilityStatus,
+    SlotFilter,
+)
+from .trend import (
+    OccupancySample,
+    OccupancyTrend,
+    TrendResult,
+    measure_occupancy_trend,
+    prune_samples,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -125,12 +141,32 @@ class ClubCoordinator(_BasePFCoordinator[ClubSnapshot]):
         )
         super().__init__(hass, entry, client, "club", interval)
         self.studio_id = int(entry.data[CONF_STUDIO_ID])
+        self._occupancy_samples: list[OccupancySample] = []
+        self.occupancy_trend: TrendResult | None = None
 
     async def _fetch(self) -> ClubSnapshot:
         detail = await self.client.async_get_studio_detail(self.studio_id)
         occupancy = await self.client.async_get_occupancy(
             self.studio_id, zone_id=detail.zone_id
         )
+        if occupancy.revealed and occupancy.current_percentage is not None:
+            now_mono = time.monotonic()
+            self._occupancy_samples.append(
+                OccupancySample(at=now_mono, percentage=occupancy.current_percentage)
+            )
+            self._occupancy_samples = prune_samples(
+                self._occupancy_samples, now_mono
+            )
+            prev = (
+                self.occupancy_trend.direction
+                if self.occupancy_trend is not None
+                else OccupancyTrend.STEADY
+            )
+            self.occupancy_trend = measure_occupancy_trend(
+                self._occupancy_samples, previous=prev
+            )
+        else:
+            self.occupancy_trend = None
         return ClubSnapshot(
             detail=detail,
             occupancy=occupancy,
@@ -159,6 +195,15 @@ class CutsCoordinator(_BasePFCoordinator[dict[int, BenefitAvailability]]):
         ]
         self.horizon_days = int(
             entry.options.get(CONF_HORIZON_DAYS, DEFAULT_HORIZON_DAYS)
+        )
+        raw_days = entry.options.get(CONF_CUTS_WEEKDAYS, list(ALL_WEEKDAYS))
+        valid_days = tuple(d for d in raw_days if d in ALL_WEEKDAYS) or ALL_WEEKDAYS
+        self.slot_filter = SlotFilter(
+            weekdays=valid_days,
+            time_from=str(
+                entry.options.get(CONF_CUTS_TIME_FROM, DEFAULT_CUTS_TIME_FROM)
+            ),
+            time_to=str(entry.options.get(CONF_CUTS_TIME_TO, DEFAULT_CUTS_TIME_TO)),
         )
         self._club_coordinator = club_coordinator
         self._store: Store[dict[str, Any]] = Store(
@@ -197,14 +242,15 @@ class CutsCoordinator(_BasePFCoordinator[dict[int, BenefitAvailability]]):
         new_events: list[dict[str, Any]] = []
 
         for benefit_id in benefit_ids:
-            avail = await self.client.async_get_benefit_availability(
+            raw_avail = await self.client.async_get_benefit_availability(
                 self.studio_id,
                 benefit_id,
                 horizon_days=self.horizon_days,
                 studio_detail=studio_detail,
                 benefit_name=self._benefit_names.get(benefit_id),
             )
-            self._benefit_names[benefit_id] = avail.benefit_name
+            self._benefit_names[benefit_id] = raw_avail.benefit_name
+            avail = _apply_slot_filter(raw_avail, self.slot_filter)
             results[benefit_id] = avail
 
             for slot in avail.slots:
@@ -326,6 +372,33 @@ class PlanetFitnessRuntimeData:
             and self.club.config_entry is not None
             and self.club.config_entry.options.get("allow_booking_writes", False)
         )
+
+
+def _apply_slot_filter(
+    avail: BenefitAvailability, slot_filter: SlotFilter
+) -> BenefitAvailability:
+    """Filter PF Cuts slots by weekday and local time window without losing raw count."""
+    total_raw = len(avail.slots)
+    if not slot_filter.is_active:
+        return replace(
+            avail,
+            total_unfiltered_slots=total_raw,
+            active_filter=slot_filter.as_dict(),
+        )
+    filtered = tuple(s for s in avail.slots if slot_filter.matches(s))
+    status = avail.status
+    if filtered:
+        status = SlotAvailabilityStatus.AVAILABLE
+    elif status == SlotAvailabilityStatus.AVAILABLE:
+        status = SlotAvailabilityStatus.NO_SLOTS
+    return replace(
+        avail,
+        status=status,
+        slots=filtered,
+        next_available_slot=filtered[0] if filtered else None,
+        total_unfiltered_slots=total_raw,
+        active_filter=slot_filter.as_dict(),
+    )
 
 
 def is_member_entry(entry: ConfigEntry) -> bool:

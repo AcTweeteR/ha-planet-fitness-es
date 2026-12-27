@@ -32,6 +32,33 @@ check_availability:
       required: false
       selector:
         text:
+    weekdays:
+      name: Días de la semana
+      description: Filtra los turnos por días de la semana (mon, tue, wed, thu, fri, sat, sun).
+      required: false
+      selector:
+        select:
+          multiple: true
+          options:
+            - mon
+            - tue
+            - wed
+            - thu
+            - fri
+            - sat
+            - sun
+    time_from:
+      name: Hora mínima (HH:MM)
+      description: Hora local mínima del club para filtrar turnos (por ejemplo, 17:00).
+      required: false
+      selector:
+        text:
+    time_to:
+      name: Hora máxima (HH:MM)
+      description: Hora local máxima del club para filtrar turnos (por ejemplo, 21:00).
+      required: false
+      selector:
+        text:
 
 list_bookings:
   name: Listar mis reservas
