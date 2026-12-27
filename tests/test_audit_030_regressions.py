@@ -1197,3 +1197,27 @@ async def test_isolated_sessions_offline_close_and_lab_rollback(
     # 3. Simulated lab rollback: entry migrated to v3 must be rejected cleanly if loaded by older version
     e_v4 = MockConfigEntry(domain=DOMAIN, version=4, data={})
     assert await async_migrate_entry(hass, e_v4) is False
+
+
+@pytest.mark.asyncio
+async def test_ha_session_async_close_uses_detach_never_close(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Closing a client backed by HA async_create_clientsession must never emit frame warnings."""
+    from homeassistant.helpers.aiohttp_client import async_create_clientsession
+
+    # 1. Config-flow style temporary session (auto_cleanup=False, owns_session=True) -> uses detach()
+    temp_sess = async_create_clientsession(
+        hass, auto_cleanup=False, cookie_jar=aiohttp.CookieJar(unsafe=False)
+    )
+    client_temp = PlanetFitnessClient(temp_sess, owns_session=True)
+    await client_temp.async_close()
+
+    # 2. Entry style session (auto_cleanup=True, owns_session=False) -> clears state without close()
+    entry_sess = async_create_clientsession(
+        hass, cookie_jar=aiohttp.CookieJar(unsafe=False)
+    )
+    client_entry = PlanetFitnessClient(entry_sess, owns_session=False)
+    await client_entry.async_close()
+
+    assert "closes the Home Assistant aiohttp session" not in caplog.text

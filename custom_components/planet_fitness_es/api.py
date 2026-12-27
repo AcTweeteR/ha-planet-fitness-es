@@ -250,9 +250,23 @@ class PlanetFitnessClient:
         return bool(self._email and self._password)
 
     async def async_close(self) -> None:
-        """Close owned isolated aiohttp session cleanly on unload."""
+        """Clear in-memory auth state/caches and detach owned temporary sessions.
+
+        Home Assistant-managed sessions created via ``async_create_clientsession``
+        must never have ``close()`` called directly (which emits a frame warning
+        and tears down the shared connector); ``detach()`` releases the session
+        cleanly while leaving HA's connector intact.
+        """
+        self._bearer_token = None
+        self._authenticated_until = None
+        self._cookies.clear()
+        self.clear_caches()
         if self._owns_session and not self._session.closed:
-            await self._session.close()
+            detach = getattr(self._session, "detach", None)
+            if callable(detach):
+                detach()
+            else:
+                await self._session.close()
 
     def clear_caches(self) -> None:
         """Invalidate cached static metadata (e.g. after reauth/reconfigure)."""

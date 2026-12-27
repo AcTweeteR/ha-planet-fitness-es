@@ -99,6 +99,7 @@ async def async_setup_entry(
 ) -> bool:
     """Set up Planet Fitness España from a config entry with isolated cookies."""
     member_mode = is_member_entry(entry)
+    # auto_cleanup=True automatically detaches this isolated session on config entry unload
     session = async_create_clientsession(
         hass, cookie_jar=aiohttp.CookieJar(unsafe=False)
     )
@@ -106,7 +107,7 @@ async def async_setup_entry(
         session,
         email=entry.data.get(CONF_EMAIL) if member_mode else None,
         password=entry.data.get(CONF_PASSWORD) if member_mode else None,
-        owns_session=True,
+        owns_session=False,
     )
 
     club = ClubCoordinator(hass, entry, client)

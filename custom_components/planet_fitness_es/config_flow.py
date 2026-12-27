@@ -116,7 +116,7 @@ class PlanetFitnessConfigFlow(ConfigFlow, domain=DOMAIN):
             self.hass, cookie_jar=aiohttp.CookieJar(unsafe=False)
         )
         return PlanetFitnessClient(
-            session, email=email, password=password, owns_session=True
+            session, email=email, password=password, owns_session=False
         )
 
     async def async_step_user(
