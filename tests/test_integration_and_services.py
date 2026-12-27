@@ -38,7 +38,10 @@ from custom_components.planet_fitness_es.const import (
 from custom_components.planet_fitness_es.diagnostics import (
     async_get_config_entry_diagnostics,
 )
-from custom_components.planet_fitness_es.models import CancellationRule
+from custom_components.planet_fitness_es.models import (
+    CancellationPolicyStatus,
+    CancellationRule,
+)
 
 from .conftest import (
     DEMO_BENEFIT_MEN_ID,
@@ -231,7 +234,7 @@ async def test_services_safeguards_booking_reconciliation_and_cancellation(
             for e in er.async_entries_for_config_entry(reg, entry.entry_id)
             if "attendance_" in e.unique_id
         ]
-        assert len(att_entries) == 4
+        assert len(att_entries) == 6
         assert all(e.disabled_by is er.RegistryEntryDisabler.INTEGRATION for e in att_entries)
 
         # Read-only check_availability works with response
@@ -322,7 +325,9 @@ async def test_services_safeguards_booking_reconciliation_and_cancellation(
 
         # Cancellation blocked when deadline passed
         client.async_get_cancellation_rule = AsyncMock(
-            return_value=CancellationRule(can_cancel=False)
+            return_value=CancellationRule(
+                status=CancellationPolicyStatus.DEADLINE_EXPIRED, can_cancel=False
+            )
         )
         with pytest.raises(ServiceValidationError):
             await hass.services.async_call(
@@ -335,7 +340,9 @@ async def test_services_safeguards_booking_reconciliation_and_cancellation(
 
         # Cancellation succeeds and verifies removal from Mis reservas
         client.async_get_cancellation_rule = AsyncMock(
-            return_value=CancellationRule(can_cancel=True)
+            return_value=CancellationRule(
+                status=CancellationPolicyStatus.ALLOWED, can_cancel=True
+            )
         )
         client.async_get_bookings = AsyncMock(side_effect=[[booked], [], []])
         canceled = await hass.services.async_call(

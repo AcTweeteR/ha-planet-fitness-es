@@ -204,14 +204,19 @@ async def test_reauth_reconfigure_and_options_flow(hass: HomeAssistant) -> None:
         assert ra_ok["reason"] == "reauth_successful"
         assert entry.data[CONF_PASSWORD] == "new-password"
 
-        # Reconfigure updates monitored services
+        # Reconfigure updates monitored services cleanly
         rc = await hass.config_entries.flow.async_init(
             DOMAIN,
             context={"source": SOURCE_RECONFIGURE, "entry_id": entry.entry_id},
         )
-        assert rc["step_id"] == "services"
-        rc_done = await hass.config_entries.flow.async_configure(
+        assert rc["step_id"] == "reconfigure"
+        rc_services = await hass.config_entries.flow.async_configure(
             rc["flow_id"],
+            {CONF_AUTH_MODE: AUTH_MODE_MEMBER, "change_club": False},
+        )
+        assert rc_services["step_id"] == "services"
+        rc_done = await hass.config_entries.flow.async_configure(
+            rc_services["flow_id"],
             {CONF_BENEFIT_IDS: [str(DEMO_BENEFIT_WOMEN_ID)]},
         )
         assert rc_done["type"] is FlowResultType.ABORT
