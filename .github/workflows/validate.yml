@@ -23,6 +23,7 @@ jobs:
       - name: Check layout and metadata
         id: layout
         run: |
+          python scripts/test_check.py
           python scripts/check.py
           if test -d custom_components; then echo 'component=yes' >> "$GITHUB_OUTPUT"; fi
       - name: Run integration tests
