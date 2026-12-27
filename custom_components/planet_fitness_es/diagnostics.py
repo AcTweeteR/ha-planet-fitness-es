@@ -1,8 +1,8 @@
 """Redacted diagnostics for Planet Fitness España.
 
 Redaction structure inspired by planet_fitness_ha (MIT License, Copyright 2026 sharpsan).
-Credentials, tokens, emails, account hashes, personal names, member numbers, and
-individual booking identifiers are stripped before export.
+Credentials, tokens, emails, account hashes, personal names, member numbers, contract IDs,
+and individual booking identifiers are stripped before export.
 """
 
 from __future__ import annotations
@@ -28,6 +28,14 @@ TO_REDACT = {
     "booking_id",
     "memberCustomerNumber",
     "customerNumber",
+    "membershipNumber",
+    "contractId",
+    "rateId",
+    "iban",
+    "phone",
+    "firstName",
+    "lastName",
+    "birthDate",
     "email",
     "address",
 }
@@ -73,6 +81,14 @@ async def async_get_config_entry_diagnostics(
                 "occupancy_level": (
                     club_data.occupancy.level.value if club_data else None
                 ),
+                "historic_days_count": (
+                    len(club_data.occupancy.historic_weekday_hourly)
+                    if club_data
+                    else 0
+                ),
+                "membership_loaded": (
+                    club_data.membership is not None if club_data else False
+                ),
             },
             "cuts": {
                 "last_update_success": runtime.cuts.last_update_success,
@@ -82,6 +98,9 @@ async def async_get_config_entry_diagnostics(
                     if runtime.cuts.last_successful_update
                     else None
                 ),
+                "alert_mode": runtime.cuts.alert_mode,
+                "alert_cooldown_minutes": runtime.cuts.alert_cooldown_minutes,
+                "alert_group_slots": runtime.cuts.alert_group_slots,
                 "services_monitored": len(cuts_data),
                 "services_summary": [
                     {
@@ -89,6 +108,7 @@ async def async_get_config_entry_diagnostics(
                         "status": avail.status.value,
                         "slots_count": len(avail.slots),
                         "usable": avail.usable,
+                        "pricing_classification": avail.pricing.classification.value,
                     }
                     for avail in cuts_data.values()
                 ],

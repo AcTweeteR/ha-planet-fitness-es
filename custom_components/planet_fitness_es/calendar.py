@@ -1,4 +1,4 @@
-"""Calendar entities separating club classes and personal bookings."""
+"""Calendar entities separating club classes, personal bookings, and PF Cuts slots."""
 
 from __future__ import annotations
 
@@ -11,10 +11,11 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from .coordinator import (
     BookingsCoordinator,
     CoursesCoordinator,
+    CutsCoordinator,
     PlanetFitnessConfigEntry,
 )
 from .entity import PlanetFitnessEntity
-from .models import parse_zone
+from .models import BookingStatus, parse_zone
 
 
 async def async_setup_entry(
@@ -22,10 +23,11 @@ async def async_setup_entry(
     entry: PlanetFitnessConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    """Set up separate calendars for club classes and member bookings."""
+    """Set up separate calendars for club classes, member bookings, and PF Cuts."""
     runtime = entry.runtime_data
     entities: list[CalendarEntity] = [
         ClubCoursesCalendar(runtime.courses, entry),
+        CutsSlotsCalendar(runtime.cuts, entry),
     ]
     if runtime.bookings is not None:
         entities.append(MemberBookingsCalendar(runtime.bookings, entry))
@@ -60,6 +62,56 @@ class ClubCoursesCalendar(PlanetFitnessEntity, CalendarEntity):
         ]
 
 
+class CutsSlotsCalendar(PlanetFitnessEntity, CalendarEntity):
+    """Optional calendar exposing available PF Cuts slots (disabled by default)."""
+
+    _attr_entity_registry_enabled_default = False
+    _attr_translation_key = "cuts_slots"
+
+    def __init__(
+        self, coordinator: CutsCoordinator, entry: PlanetFitnessConfigEntry
+    ) -> None:
+        super().__init__(coordinator, entry, "cuts_slots_calendar")
+
+    def _all_events(self) -> list[CalendarEvent]:
+        data = self.coordinator.data
+        if not isinstance(data, dict):
+            return []
+        events: list[CalendarEvent] = []
+        for avail in data.values():
+            for slot in avail.slots:
+                desc = f"Reservar en portal oficial: {avail.booking_url}"
+                if slot.resource_label:
+                    desc = f"Profesional: {slot.resource_label}\n{desc}"
+                events.append(
+                    CalendarEvent(
+                        start=slot.start,
+                        end=slot.end,
+                        summary=avail.benefit_name,
+                        description=desc,
+                        location=self.coordinator.studio_name,
+                    )
+                )
+        return sorted(events, key=lambda e: e.start)
+
+    @property
+    def event(self) -> CalendarEvent | None:
+        now = datetime.now(parse_zone(self.coordinator.zone_id))
+        for ev in self._all_events():
+            if ev.end > now:
+                return ev
+        return None
+
+    async def async_get_events(
+        self, hass: HomeAssistant, start_date: datetime, end_date: datetime
+    ) -> list[CalendarEvent]:
+        return [
+            ev
+            for ev in self._all_events()
+            if ev.end > start_date and ev.start < end_date
+        ]
+
+
 class MemberBookingsCalendar(PlanetFitnessEntity, CalendarEntity):
     """Calendar showing only the authenticated member's own bookings (Mis reservas)."""
 
@@ -74,7 +126,10 @@ class MemberBookingsCalendar(PlanetFitnessEntity, CalendarEntity):
     def event(self) -> CalendarEvent | None:
         now = datetime.now(parse_zone(self.coordinator.zone_id))
         for booking in self.coordinator.data or []:
-            if booking.end > now:
+            if (
+                booking.end > now
+                and booking.booking_status != BookingStatus.CANCELED
+            ):
                 return _booking_to_event(booking)
         return None
 
@@ -84,7 +139,9 @@ class MemberBookingsCalendar(PlanetFitnessEntity, CalendarEntity):
         return [
             _booking_to_event(booking)
             for booking in self.coordinator.data or []
-            if booking.end > start_date and booking.start < end_date
+            if booking.booking_status != BookingStatus.CANCELED
+            and booking.end > start_date
+            and booking.start < end_date
         ]
 
 

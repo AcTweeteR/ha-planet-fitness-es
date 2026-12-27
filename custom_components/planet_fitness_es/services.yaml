@@ -1,6 +1,6 @@
 check_availability:
   name: Consultar disponibilidad de citas (PF Cuts)
-  description: Consulta los huecos disponibles en el portal oficial para el club y servicios configurados. Devuelve los turnos encontrados y el enlace oficial al portal.
+  description: Consulta los huecos disponibles en el portal oficial para el club y servicios configurados. Admite caché local para evitar peticiones HTTP repetidas y filtro de citas anteriores a tu próxima reserva.
   fields:
     entry_id:
       name: Entrada de configuración
@@ -59,6 +59,20 @@ check_availability:
       required: false
       selector:
         text:
+    use_cached:
+      name: Usar datos en caché
+      description: Si está activado, reutiliza el último sondeo del coordinador sin emitir nuevas peticiones HTTP.
+      required: false
+      default: false
+      selector:
+        boolean:
+    before_next_booking:
+      name: Solo anteriores a mi próxima reserva
+      description: Devuelve únicamente turnos anteriores a tu próxima reserva activa.
+      required: false
+      default: false
+      selector:
+        boolean:
 
 list_bookings:
   name: Listar mis reservas
@@ -71,9 +85,31 @@ list_bookings:
       selector:
         text:
 
+get_club_status:
+  name: Obtener estado completo del club
+  description: Devuelve un resumen estructurado en caché (0 peticiones HTTP) con horario de hoy, estado abierto/cerrado, aforo, tendencia, mejor franja horaria, próxima clase, próxima reserva y resumen de PF Cuts.
+  fields:
+    entry_id:
+      name: Entrada de configuración
+      description: Identificador de la entrada si hay varios clubes configurados.
+      required: false
+      selector:
+        text:
+
+get_attendance_summary:
+  name: Obtener resumen de asistencia
+  description: Devuelve estadísticas de asistencia (semana actual, últimos 30 días, año, racha semanal, última visita y días transcurridos) de la cuenta de socio.
+  fields:
+    entry_id:
+      name: Entrada de configuración
+      description: Identificador de la entrada si hay varias cuentas configuradas.
+      required: false
+      selector:
+        text:
+
 book_appointment:
   name: Reservar cita individual (PF Cuts)
-  description: Reserva un turno disponible si las escrituras están activadas explícitamente en opciones y todos los parámetros de confirmación coinciden. Verifica el resultado en Mis reservas.
+  description: Reserva un turno disponible si las escrituras están activadas explícitamente en opciones y todos los parámetros de confirmación (club, servicio, horario, coste y moneda) coinciden. Verifica el resultado real en Mis reservas.
   fields:
     entry_id:
       name: Entrada de configuración
@@ -82,7 +118,7 @@ book_appointment:
         text:
     club_name:
       name: Nombre del club
-      description: Debe coincidir exactamente con el club configurado.
+      description: Debe coincidir con el club configurado.
       required: true
       selector:
         text:
@@ -95,7 +131,7 @@ book_appointment:
           mode: box
     service_name:
       name: Nombre del servicio
-      description: Debe coincidir exactamente con el servicio consultado.
+      description: Debe coincidir con el servicio consultado.
       required: true
       selector:
         text:
@@ -112,14 +148,21 @@ book_appointment:
       selector:
         text:
     acknowledged_cost:
-      name: Coste confirmado (EUR)
-      description: Importe confirmado para la reserva (0 si está incluida en la membresía).
+      name: Coste confirmado
+      description: Importe exacto confirmado para la reserva (0.00 si está incluida en la membresía). Se bloquea si el precio del proveedor es desconocido o cambia.
       required: true
       selector:
         number:
           min: 0
           step: 0.01
           mode: box
+    acknowledged_currency:
+      name: Moneda confirmada (ISO 4217)
+      description: Código de moneda de 3 letras (por defecto EUR).
+      required: false
+      default: EUR
+      selector:
+        text:
     acknowledged_terms:
       name: Condiciones aceptadas
       required: true
@@ -133,7 +176,7 @@ book_appointment:
 
 book_class:
   name: Reservar clase colectiva
-  description: Reserva una plaza en una clase del club si las escrituras están habilitadas explícitamente en opciones. Verifica el resultado en Mis reservas.
+  description: Reserva una plaza en una clase del club con las mismas garantías que PF Cuts (horario, club, precio, disponibilidad y diferenciación estricta entre plaza confirmada y lista de espera).
   fields:
     entry_id:
       name: Entrada de configuración
@@ -157,8 +200,36 @@ book_class:
       required: true
       selector:
         text:
+    start_datetime:
+      name: Inicio de la clase
+      description: Fecha y hora ISO 8601 con zona horaria de inicio de la clase.
+      required: true
+      selector:
+        text:
+    end_datetime:
+      name: Fin de la clase
+      description: Fecha y hora ISO 8601 con zona horaria de fin de la clase.
+      required: true
+      selector:
+        text:
+    acknowledged_cost:
+      name: Coste confirmado
+      description: Importe exacto confirmado (0.00 si está incluida en la membresía).
+      required: true
+      selector:
+        number:
+          min: 0
+          step: 0.01
+          mode: box
+    acknowledged_currency:
+      name: Moneda confirmada (ISO 4217)
+      required: false
+      default: EUR
+      selector:
+        text:
     waiting_list:
-      name: Lista de espera
+      name: Solicitar lista de espera
+      description: Permite apuntarse a lista de espera si la clase está llena. Nunca se comunica como plaza confirmada.
       required: false
       default: false
       selector:
@@ -176,7 +247,7 @@ book_class:
 
 cancel_booking:
   name: Cancelar reserva propia
-  description: Cancela una reserva existente tras verificar titularidad y reglas de cancelación en Mis reservas.
+  description: Cancela una reserva existente tras verificar titularidad y política de cancelación completa en Mis reservas. Bloquea si la política es desconocida o expirada.
   fields:
     entry_id:
       name: Entrada de configuración
@@ -188,6 +259,18 @@ cancel_booking:
       required: true
       selector:
         text:
+    club_name:
+      name: Nombre del club (verificación opcional)
+      required: false
+      selector:
+        text:
+    acknowledged_penalty:
+      name: Acepto posible penalización
+      description: Requerido únicamente si la política del club indica penalización por cancelación.
+      required: false
+      default: false
+      selector:
+        boolean:
     confirm:
       name: Confirmación explícita
       required: true
