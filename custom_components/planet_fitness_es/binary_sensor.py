@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
     BinarySensorEntity,
 )
-from homeassistant.core import HomeAssistant
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.helpers.event import async_track_point_in_time
 
 from .coordinator import ClubCoordinator, CutsCoordinator, PlanetFitnessConfigEntry
 from .entity import PlanetFitnessEntity
@@ -40,7 +41,7 @@ async def async_setup_entry(
 
 
 class ClubOpenBinarySensor(PlanetFitnessEntity, BinarySensorEntity):
-    """Indicates whether the configured club is currently open."""
+    """Indicates whether the configured club is currently open (exact transitions)."""
 
     _attr_device_class = BinarySensorDeviceClass.OPENING
     _attr_translation_key = "club_open"
@@ -49,6 +50,50 @@ class ClubOpenBinarySensor(PlanetFitnessEntity, BinarySensorEntity):
         self, coordinator: ClubCoordinator, entry: PlanetFitnessConfigEntry
     ) -> None:
         super().__init__(coordinator, entry, "club_open")
+        self._unsub_boundary: CALLBACK_TYPE | None = None
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self._schedule_next_boundary()
+
+    async def async_will_remove_from_hass(self) -> None:
+        self._cancel_boundary()
+        await super().async_will_remove_from_hass()
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        self._schedule_next_boundary()
+        super()._handle_coordinator_update()
+
+    @callback
+    def _cancel_boundary(self) -> None:
+        if self._unsub_boundary is not None:
+            self._unsub_boundary()
+            self._unsub_boundary = None
+
+    @callback
+    def _schedule_next_boundary(self) -> None:
+        self._cancel_boundary()
+        snap = self.coordinator.data
+        if not snap or self.hass is None:
+            return
+        tz = parse_zone(snap.detail.zone_id)
+        hours = build_club_hours(
+            snap.detail.opening_hours, snap.detail.closing_periods
+        )
+        nxt = hours.next_change(datetime.now(tz))
+        if nxt is not None:
+            self._unsub_boundary = async_track_point_in_time(
+                self.hass,
+                self._on_boundary_reached,
+                nxt + timedelta(seconds=1),
+            )
+
+    @callback
+    def _on_boundary_reached(self, _now: datetime) -> None:
+        self._unsub_boundary = None
+        self._schedule_next_boundary()
+        self.async_write_ha_state()
 
     @property
     def is_on(self) -> bool | None:
@@ -65,6 +110,7 @@ class ClubOpenBinarySensor(PlanetFitnessEntity, BinarySensorEntity):
 class CutsAvailableBinarySensor(PlanetFitnessEntity, BinarySensorEntity):
     """Indicates whether bookable PF Cuts slots are currently available."""
 
+    _attr_icon = "mdi:content-cut"
     _attr_translation_key = "cuts_available"
 
     def __init__(

@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import logging
-import re
 from collections.abc import Mapping
 from typing import Any
 
+import aiohttp
 import voluptuous as vol
 from homeassistant.config_entries import (
     ConfigEntry,
@@ -15,7 +15,7 @@ from homeassistant.config_entries import (
     OptionsFlow,
 )
 from homeassistant.core import callback
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.helpers.selector import (
     BooleanSelector,
     NumberSelector,
@@ -37,10 +37,15 @@ from .api import (
     PlanetFitnessPermissionError,
 )
 from .const import (
+    ALERT_MODES,
     ALL_WEEKDAYS,
     AUTH_MODE_MEMBER,
     AUTH_MODE_PUBLIC,
     CONF_ACCOUNT_HASH,
+    CONF_ALERT_COOLDOWN_MINUTES,
+    CONF_ALERT_GROUP_SLOTS,
+    CONF_ALERT_MAX_DAYS,
+    CONF_ALERT_MODE,
     CONF_ALLOW_BOOKING_WRITES,
     CONF_AUTH_MODE,
     CONF_BENEFIT_IDS,
@@ -59,6 +64,10 @@ from .const import (
     CONF_STUDIO_NAME,
     CONF_STUDIO_TIMEZONE,
     CONFIG_VERSION,
+    DEFAULT_ALERT_COOLDOWN_MINUTES,
+    DEFAULT_ALERT_GROUP_SLOTS,
+    DEFAULT_ALERT_MAX_DAYS,
+    DEFAULT_ALERT_MODE,
     DEFAULT_BOOKINGS_SCAN_INTERVAL,
     DEFAULT_CLUB_SCAN_INTERVAL,
     DEFAULT_COURSES_SCAN_INTERVAL,
@@ -79,13 +88,13 @@ from .const import (
     MIN_CUTS_SCAN_INTERVAL,
     MIN_HORIZON_DAYS,
 )
-from .models import BenefitSummary, StudioSummary
+from .models import BenefitSummary, StudioSummary, parse_hhmm_strict
 
 _LOGGER = logging.getLogger(__name__)
 
 
 class PlanetFitnessConfigFlow(ConfigFlow, domain=DOMAIN):
-    """Handle config, reconfigure, and reauth flows for Planet Fitness España."""
+    """Handle config, reconfigure (incl. public->member upgrade), and reauth flows."""
 
     VERSION = CONFIG_VERSION
 
@@ -103,8 +112,11 @@ class PlanetFitnessConfigFlow(ConfigFlow, domain=DOMAIN):
     def _make_client(
         self, email: str | None = None, password: str | None = None
     ) -> PlanetFitnessClient:
+        session = async_create_clientsession(
+            self.hass, cookie_jar=aiohttp.CookieJar(unsafe=False)
+        )
         return PlanetFitnessClient(
-            async_get_clientsession(self.hass), email=email, password=password
+            session, email=email, password=password, owns_session=True
         )
 
     async def async_step_user(
@@ -119,19 +131,11 @@ class PlanetFitnessConfigFlow(ConfigFlow, domain=DOMAIN):
 
         schema = vol.Schema(
             {
-                vol.Required(CONF_AUTH_MODE, default=AUTH_MODE_PUBLIC): SelectSelector(
+                vol.Required(CONF_AUTH_MODE, default=self._auth_mode): SelectSelector(
                     SelectSelectorConfig(
-                        options=[
-                            SelectOptionDict(
-                                value=AUTH_MODE_PUBLIC,
-                                label="Club público (sin credenciales)",
-                            ),
-                            SelectOptionDict(
-                                value=AUTH_MODE_MEMBER,
-                                label="Cuenta de socio (miembro.planetfitness.es)",
-                            ),
-                        ],
+                        options=[AUTH_MODE_PUBLIC, AUTH_MODE_MEMBER],
                         mode=SelectSelectorMode.LIST,
+                        translation_key="auth_mode",
                     )
                 )
             }
@@ -160,12 +164,20 @@ class PlanetFitnessConfigFlow(ConfigFlow, domain=DOMAIN):
             except Exception:
                 _LOGGER.exception("Unexpected error during member login")
                 errors["base"] = "unknown"
-            else:
-                self._email = email
-                self._password = password
-                self._account_hash = account_hash
-                self._home_studio_id = home_studio_id
-                return await self.async_step_club()
+            finally:
+                await client.async_close()
+
+            if not errors:
+                if self._reconfigure_entry is not None:
+                    old_hash = self._reconfigure_entry.data.get(CONF_ACCOUNT_HASH)
+                    if old_hash and account_hash != old_hash:
+                        errors["base"] = "wrong_account"
+                if not errors:
+                    self._email = email
+                    self._password = password
+                    self._account_hash = account_hash
+                    self._home_studio_id = home_studio_id
+                    return await self.async_step_club()
 
         schema = vol.Schema(
             {
@@ -195,6 +207,8 @@ class PlanetFitnessConfigFlow(ConfigFlow, domain=DOMAIN):
             except Exception:
                 _LOGGER.exception("Unexpected error loading clubs")
                 errors["base"] = "unknown"
+            finally:
+                await client.async_close()
 
         if user_input is not None and self._studios:
             studio_id = int(user_input[CONF_STUDIO_ID])
@@ -204,6 +218,11 @@ class PlanetFitnessConfigFlow(ConfigFlow, domain=DOMAIN):
             if studio is None:
                 errors["base"] = "invalid_club"
             else:
+                if (
+                    self._selected_studio is not None
+                    and self._selected_studio.studio_id != studio.studio_id
+                ):
+                    self._benefits = []
                 self._selected_studio = studio
                 return await self.async_step_services()
 
@@ -214,10 +233,15 @@ class PlanetFitnessConfigFlow(ConfigFlow, domain=DOMAIN):
             SelectOptionDict(value=str(s.studio_id), label=s.name)
             for s in self._studios
         ]
+        preferred_id = (
+            self._selected_studio.studio_id
+            if self._selected_studio is not None
+            else self._home_studio_id
+        )
         default_id = str(
-            self._home_studio_id
-            if self._home_studio_id
-            and any(s.studio_id == self._home_studio_id for s in self._studios)
+            preferred_id
+            if preferred_id
+            and any(s.studio_id == preferred_id for s in self._studios)
             else self._studios[0].studio_id
         )
         schema = vol.Schema(
@@ -245,8 +269,13 @@ class PlanetFitnessConfigFlow(ConfigFlow, domain=DOMAIN):
                     self._selected_studio.studio_id
                 )
             except PlanetFitnessError:
-                errors["base"] = "cannot_connect"
-                self._benefits = []
+                # Never overwrite existing benefit_ids with [] on transient errors!
+                return self.async_abort(reason="cannot_connect")
+            except Exception:
+                _LOGGER.exception("Unexpected error loading services")
+                return self.async_abort(reason="cannot_connect")
+            finally:
+                await client.async_close()
 
         if user_input is not None:
             raw_ids = user_input.get(CONF_BENEFIT_IDS, [])
@@ -272,7 +301,9 @@ class PlanetFitnessConfigFlow(ConfigFlow, domain=DOMAIN):
             existing = self._reconfigure_entry.data.get(CONF_BENEFIT_IDS)
             if isinstance(existing, list):
                 valid_set = {str(b.benefit_id) for b in self._benefits}
-                default_ids = [str(i) for i in existing if str(i) in valid_set]
+                matched = [str(i) for i in existing if str(i) in valid_set]
+                if matched:
+                    default_ids = matched
 
         schema = vol.Schema(
             {
@@ -313,11 +344,30 @@ class PlanetFitnessConfigFlow(ConfigFlow, domain=DOMAIN):
             data[CONF_ACCOUNT_HASH] = self._account_hash
 
         if self._reconfigure_entry is not None:
-            await self.async_set_unique_id(unique_id)
-            self._abort_if_unique_id_mismatch(reason="wrong_account")
+            old_entry = self._reconfigure_entry
+            # Prevent collision with another existing entry if upgrading public -> member or changing club
+            if unique_id != old_entry.unique_id:
+                existing_other = next(
+                    (
+                        e
+                        for e in self._async_current_entries()
+                        if e.entry_id != old_entry.entry_id
+                        and e.unique_id == unique_id
+                    ),
+                    None,
+                )
+                if existing_other is not None:
+                    return self.async_abort(reason="already_configured")
+                return self.async_update_reload_and_abort(
+                    old_entry,
+                    unique_id=unique_id,
+                    title=title,
+                    data=data,
+                )
             return self.async_update_reload_and_abort(
-                self._reconfigure_entry,
-                data_updates=data,
+                old_entry,
+                title=title,
+                data=data,
             )
 
         await self.async_set_unique_id(unique_id)
@@ -327,7 +377,7 @@ class PlanetFitnessConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_reconfigure(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Allow updating monitored services (and credentials in member mode)."""
+        """Allow updating mode (e.g. public -> member), club, and monitored services."""
         entry = self._get_reconfigure_entry()
         self._reconfigure_entry = entry
         self._auth_mode = str(entry.data.get(CONF_AUTH_MODE, AUTH_MODE_PUBLIC))
@@ -339,7 +389,38 @@ class PlanetFitnessConfigFlow(ConfigFlow, domain=DOMAIN):
             name=str(entry.data.get(CONF_STUDIO_NAME, "")),
             zone_id=str(entry.data.get(CONF_STUDIO_TIMEZONE, DEFAULT_TIMEZONE)),
         )
-        return await self.async_step_services()
+
+        if user_input is not None:
+            chosen_mode = user_input[CONF_AUTH_MODE]
+            change_club = bool(user_input.get("change_club", False))
+            mode_changed = chosen_mode != self._auth_mode
+            self._auth_mode = chosen_mode
+
+            if chosen_mode == AUTH_MODE_MEMBER and (
+                mode_changed or not self._email or not self._password
+            ):
+                return await self.async_step_credentials()
+            if chosen_mode == AUTH_MODE_PUBLIC:
+                self._email = None
+                self._password = None
+                self._account_hash = None
+            if change_club:
+                return await self.async_step_club()
+            return await self.async_step_services()
+
+        schema = vol.Schema(
+            {
+                vol.Required(CONF_AUTH_MODE, default=self._auth_mode): SelectSelector(
+                    SelectSelectorConfig(
+                        options=[AUTH_MODE_PUBLIC, AUTH_MODE_MEMBER],
+                        mode=SelectSelectorMode.LIST,
+                        translation_key="auth_mode",
+                    )
+                ),
+                vol.Optional("change_club", default=False): BooleanSelector(),
+            }
+        )
+        return self.async_show_form(step_id="reconfigure", data_schema=schema)
 
     async def async_step_reauth(
         self, entry_data: Mapping[str, Any]
@@ -367,7 +448,13 @@ class PlanetFitnessConfigFlow(ConfigFlow, domain=DOMAIN):
                 errors["base"] = "forbidden"
             except PlanetFitnessError:
                 errors["base"] = "cannot_connect"
-            else:
+            except Exception:
+                _LOGGER.exception("Unexpected error during reauthentication")
+                errors["base"] = "unknown"
+            finally:
+                await client.async_close()
+
+            if not errors:
                 expected_hash = entry.data.get(CONF_ACCOUNT_HASH)
                 if expected_hash and account_hash != expected_hash:
                     errors["base"] = "wrong_account"
@@ -402,35 +489,50 @@ class PlanetFitnessConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 class PlanetFitnessOptionsFlow(OptionsFlow):
-    """Configure polling intervals, PF Cuts horizon, and opt-in member features."""
-
-    @staticmethod
-    def _valid_hhmm(value: str) -> bool:
-        if not re.fullmatch(r"\d{2}:\d{2}", value):
-            return False
-        hour, minute = int(value[:2]), int(value[3:])
-        return 0 <= hour <= 23 and 0 <= minute <= 59
+    """Configure polling intervals, PF Cuts filters, smart alerts, and member features."""
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         if user_input is not None:
-            t_from = str(user_input.get(CONF_CUTS_TIME_FROM) or DEFAULT_CUTS_TIME_FROM).strip()
-            t_to = str(user_input.get(CONF_CUTS_TIME_TO) or DEFAULT_CUTS_TIME_TO).strip()
-            if not self._valid_hhmm(t_from) or not self._valid_hhmm(t_to) or t_from > t_to:
+            t_from_raw = str(
+                user_input.get(CONF_CUTS_TIME_FROM) or DEFAULT_CUTS_TIME_FROM
+            ).strip()
+            t_to_raw = str(
+                user_input.get(CONF_CUTS_TIME_TO) or DEFAULT_CUTS_TIME_TO
+            ).strip()
+            t_from = parse_hhmm_strict(t_from_raw)
+            t_to = parse_hhmm_strict(t_to_raw)
+            if t_from is None or t_to is None or t_from > t_to:
                 errors["base"] = "invalid_time_range"
             else:
                 cleaned = {
                     CONF_CUTS_SCAN_INTERVAL: int(user_input[CONF_CUTS_SCAN_INTERVAL]),
                     CONF_CLUB_SCAN_INTERVAL: int(user_input[CONF_CLUB_SCAN_INTERVAL]),
-                    CONF_COURSES_SCAN_INTERVAL: int(user_input[CONF_COURSES_SCAN_INTERVAL]),
+                    CONF_COURSES_SCAN_INTERVAL: int(
+                        user_input[CONF_COURSES_SCAN_INTERVAL]
+                    ),
                     CONF_HORIZON_DAYS: int(user_input[CONF_HORIZON_DAYS]),
                     CONF_CUTS_WEEKDAYS: list(
                         user_input.get(CONF_CUTS_WEEKDAYS) or ALL_WEEKDAYS
                     ),
-                    CONF_CUTS_TIME_FROM: t_from,
-                    CONF_CUTS_TIME_TO: t_to,
+                    CONF_CUTS_TIME_FROM: t_from_raw,
+                    CONF_CUTS_TIME_TO: t_to_raw,
+                    CONF_ALERT_MODE: str(
+                        user_input.get(CONF_ALERT_MODE, DEFAULT_ALERT_MODE)
+                    ),
+                    CONF_ALERT_COOLDOWN_MINUTES: int(
+                        user_input.get(
+                            CONF_ALERT_COOLDOWN_MINUTES, DEFAULT_ALERT_COOLDOWN_MINUTES
+                        )
+                    ),
+                    CONF_ALERT_MAX_DAYS: int(
+                        user_input.get(CONF_ALERT_MAX_DAYS, DEFAULT_ALERT_MAX_DAYS)
+                    ),
+                    CONF_ALERT_GROUP_SLOTS: bool(
+                        user_input.get(CONF_ALERT_GROUP_SLOTS, DEFAULT_ALERT_GROUP_SLOTS)
+                    ),
                 }
                 if self.config_entry.data.get(CONF_AUTH_MODE) == AUTH_MODE_MEMBER:
                     cleaned[CONF_BOOKINGS_SCAN_INTERVAL] = int(
@@ -475,17 +577,10 @@ class PlanetFitnessOptionsFlow(OptionsFlow):
                 default=opts.get(CONF_CUTS_WEEKDAYS, list(ALL_WEEKDAYS)),
             ): SelectSelector(
                 SelectSelectorConfig(
-                    options=[
-                        SelectOptionDict(value="mon", label="Lunes"),
-                        SelectOptionDict(value="tue", label="Martes"),
-                        SelectOptionDict(value="wed", label="Miércoles"),
-                        SelectOptionDict(value="thu", label="Jueves"),
-                        SelectOptionDict(value="fri", label="Viernes"),
-                        SelectOptionDict(value="sat", label="Sábado"),
-                        SelectOptionDict(value="sun", label="Domingo"),
-                    ],
+                    options=list(ALL_WEEKDAYS),
                     multiple=True,
                     mode=SelectSelectorMode.DROPDOWN,
+                    translation_key="weekdays",
                 )
             ),
             vol.Required(
@@ -496,6 +591,46 @@ class PlanetFitnessOptionsFlow(OptionsFlow):
                 CONF_CUTS_TIME_TO,
                 default=opts.get(CONF_CUTS_TIME_TO, DEFAULT_CUTS_TIME_TO),
             ): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT)),
+            vol.Required(
+                CONF_ALERT_MODE,
+                default=opts.get(CONF_ALERT_MODE, DEFAULT_ALERT_MODE),
+            ): SelectSelector(
+                SelectSelectorConfig(
+                    options=list(ALERT_MODES),
+                    mode=SelectSelectorMode.DROPDOWN,
+                    translation_key="alert_mode",
+                )
+            ),
+            vol.Required(
+                CONF_ALERT_COOLDOWN_MINUTES,
+                default=opts.get(
+                    CONF_ALERT_COOLDOWN_MINUTES, DEFAULT_ALERT_COOLDOWN_MINUTES
+                ),
+            ): NumberSelector(
+                NumberSelectorConfig(
+                    min=0,
+                    max=1440,
+                    step=5,
+                    mode=NumberSelectorMode.BOX,
+                    unit_of_measurement="min",
+                )
+            ),
+            vol.Required(
+                CONF_ALERT_MAX_DAYS,
+                default=opts.get(CONF_ALERT_MAX_DAYS, DEFAULT_ALERT_MAX_DAYS),
+            ): NumberSelector(
+                NumberSelectorConfig(
+                    min=1,
+                    max=28,
+                    step=1,
+                    mode=NumberSelectorMode.BOX,
+                    unit_of_measurement="d",
+                )
+            ),
+            vol.Required(
+                CONF_ALERT_GROUP_SLOTS,
+                default=opts.get(CONF_ALERT_GROUP_SLOTS, DEFAULT_ALERT_GROUP_SLOTS),
+            ): BooleanSelector(),
             vol.Required(
                 CONF_CLUB_SCAN_INTERVAL,
                 default=opts.get(CONF_CLUB_SCAN_INTERVAL, DEFAULT_CLUB_SCAN_INTERVAL),

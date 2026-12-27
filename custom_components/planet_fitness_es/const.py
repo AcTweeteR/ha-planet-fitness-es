@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Final
 
 DOMAIN: Final = "planet_fitness_es"
-CONFIG_VERSION: Final = 2
+CONFIG_VERSION: Final = 3
 
 PORTAL_BASE_URL: Final = "https://miembro.planetfitness.es"
 PORTAL_ALLOWED_HOST: Final = "miembro.planetfitness.es"
@@ -40,6 +40,10 @@ CONF_HORIZON_DAYS: Final = "horizon_days"
 CONF_CUTS_WEEKDAYS: Final = "cuts_weekdays"
 CONF_CUTS_TIME_FROM: Final = "cuts_time_from"
 CONF_CUTS_TIME_TO: Final = "cuts_time_to"
+CONF_ALERT_MODE: Final = "alert_mode"
+CONF_ALERT_COOLDOWN_MINUTES: Final = "alert_cooldown_minutes"
+CONF_ALERT_MAX_DAYS: Final = "alert_max_days"
+CONF_ALERT_GROUP_SLOTS: Final = "alert_group_slots"
 CONF_ALLOW_BOOKING_WRITES: Final = "allow_booking_writes"
 CONF_ENABLE_ATTENDANCE: Final = "enable_attendance"
 
@@ -54,6 +58,24 @@ ALL_WEEKDAYS: Final[tuple[str, ...]] = (
 )
 DEFAULT_CUTS_TIME_FROM: Final = "00:00"
 DEFAULT_CUTS_TIME_TO: Final = "23:59"
+
+# Smart alert modes
+ALERT_MODE_PREFERRED: Final = "preferred"
+ALERT_MODE_ANY: Final = "any"
+ALERT_MODE_BEFORE_NEXT_BOOKING: Final = "before_next_booking"
+ALERT_MODE_NEXT_DAYS: Final = "next_days"
+ALERT_MODE_BEST_ONLY: Final = "best_only"
+ALERT_MODES: Final[tuple[str, ...]] = (
+    ALERT_MODE_PREFERRED,
+    ALERT_MODE_ANY,
+    ALERT_MODE_BEFORE_NEXT_BOOKING,
+    ALERT_MODE_NEXT_DAYS,
+    ALERT_MODE_BEST_ONLY,
+)
+DEFAULT_ALERT_MODE: Final = ALERT_MODE_PREFERRED
+DEFAULT_ALERT_COOLDOWN_MINUTES: Final = 0
+DEFAULT_ALERT_MAX_DAYS: Final = 3
+DEFAULT_ALERT_GROUP_SLOTS: Final = True
 
 # Defaults and bounds (minutes / days)
 DEFAULT_CUTS_SCAN_INTERVAL: Final = 10
@@ -78,8 +100,10 @@ DEFAULT_HORIZON_DAYS: Final = 14
 MIN_HORIZON_DAYS: Final = 1
 MAX_HORIZON_DAYS: Final = 28
 
-# Provider API hard limit verified against miembro.planetfitness.es v4 endpoint:
-# "startDate/endDate difference must not be greater than 7 days."
+# Static metadata cache TTL (hours) to minimize HTTP load on Raspberry Pi
+STATIC_CACHE_TTL_HOURS: Final = 6
+
+# Provider API hard limit verified against miembro.planetfitness.es v4 endpoint
 PROVIDER_MAX_RANGE_DAYS: Final = 7
 
 # Events
@@ -88,6 +112,8 @@ EVENT_SLOT_AVAILABLE: Final = f"{DOMAIN}_slot_available"
 # Services
 SERVICE_CHECK_AVAILABILITY: Final = "check_availability"
 SERVICE_LIST_BOOKINGS: Final = "list_bookings"
+SERVICE_GET_CLUB_STATUS: Final = "get_club_status"
+SERVICE_GET_ATTENDANCE_SUMMARY: Final = "get_attendance_summary"
 SERVICE_BOOK_APPOINTMENT: Final = "book_appointment"
 SERVICE_BOOK_CLASS: Final = "book_class"
 SERVICE_CANCEL_BOOKING: Final = "cancel_booking"

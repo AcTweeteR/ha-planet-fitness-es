@@ -4,15 +4,21 @@ from __future__ import annotations
 
 import logging
 
+import aiohttp
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.aiohttp_client import async_create_clientsession
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from .api import PlanetFitnessClient
 from .const import (
     ALL_WEEKDAYS,
+    CONF_ALERT_COOLDOWN_MINUTES,
+    CONF_ALERT_GROUP_SLOTS,
+    CONF_ALERT_MAX_DAYS,
+    CONF_ALERT_MODE,
     CONF_CUTS_TIME_FROM,
     CONF_CUTS_TIME_TO,
     CONF_CUTS_WEEKDAYS,
@@ -21,6 +27,10 @@ from .const import (
     CONF_STUDIO_ID,
     CONF_STUDIO_NAME,
     CONFIG_VERSION,
+    DEFAULT_ALERT_COOLDOWN_MINUTES,
+    DEFAULT_ALERT_GROUP_SLOTS,
+    DEFAULT_ALERT_MAX_DAYS,
+    DEFAULT_ALERT_MODE,
     DEFAULT_CUTS_TIME_FROM,
     DEFAULT_CUTS_TIME_TO,
     DOMAIN,
@@ -36,7 +46,11 @@ from .coordinator import (
     is_attendance_enabled,
     is_member_entry,
 )
-from .services import async_register_services, async_unregister_services
+from .services import (
+    async_register_services,
+    async_unregister_services,
+    release_write_lock,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -58,33 +72,47 @@ async def async_migrate_entry(
             CONFIG_VERSION,
         )
         return False
+
+    new_options = dict(entry.options)
     if entry.version < 2:
-        new_options = dict(entry.options)
         new_options.setdefault(CONF_CUTS_WEEKDAYS, list(ALL_WEEKDAYS))
         new_options.setdefault(CONF_CUTS_TIME_FROM, DEFAULT_CUTS_TIME_FROM)
         new_options.setdefault(CONF_CUTS_TIME_TO, DEFAULT_CUTS_TIME_TO)
-        hass.config_entries.async_update_entry(
-            entry, options=new_options, version=2
-        )
+        hass.config_entries.async_update_entry(entry, options=new_options, version=2)
         _LOGGER.info("Migrated Planet Fitness España config entry to v2")
+
+    if entry.version < 3:
+        new_options.setdefault(CONF_ALERT_MODE, DEFAULT_ALERT_MODE)
+        new_options.setdefault(
+            CONF_ALERT_COOLDOWN_MINUTES, DEFAULT_ALERT_COOLDOWN_MINUTES
+        )
+        new_options.setdefault(CONF_ALERT_MAX_DAYS, DEFAULT_ALERT_MAX_DAYS)
+        new_options.setdefault(CONF_ALERT_GROUP_SLOTS, DEFAULT_ALERT_GROUP_SLOTS)
+        hass.config_entries.async_update_entry(entry, options=new_options, version=3)
+        _LOGGER.info("Migrated Planet Fitness España config entry to v3")
+
     return True
 
 
 async def async_setup_entry(
     hass: HomeAssistant, entry: PlanetFitnessConfigEntry
 ) -> bool:
-    """Set up Planet Fitness España from a config entry."""
+    """Set up Planet Fitness España from a config entry with isolated cookies."""
     member_mode = is_member_entry(entry)
+    session = async_create_clientsession(
+        hass, cookie_jar=aiohttp.CookieJar(unsafe=False)
+    )
     client = PlanetFitnessClient(
-        async_get_clientsession(hass),
+        session,
         email=entry.data.get(CONF_EMAIL) if member_mode else None,
         password=entry.data.get(CONF_PASSWORD) if member_mode else None,
+        owns_session=True,
     )
 
     club = ClubCoordinator(hass, entry, client)
-    cuts = CutsCoordinator(hass, entry, client, club)
-    courses = CoursesCoordinator(hass, entry, client)
     bookings = BookingsCoordinator(hass, entry, client) if member_mode else None
+    cuts = CutsCoordinator(hass, entry, client, club, bookings_coordinator=bookings)
+    courses = CoursesCoordinator(hass, entry, client)
     attendance = (
         AttendanceCoordinator(hass, entry, client)
         if is_attendance_enabled(entry)
@@ -92,11 +120,14 @@ async def async_setup_entry(
     )
 
     # First refresh of club details validates connectivity (and auth in member mode)
-    await club.async_config_entry_first_refresh()
+    try:
+        await club.async_config_entry_first_refresh()
+    except Exception:
+        await client.async_close()
+        raise
 
-    # Isolate secondary datasets so a failure in PF Cuts, classes, bookings,
-    # or attendance never prevents the rest of the integration from loading.
-    for secondary in (cuts, courses, bookings, attendance):
+    # Refresh bookings before cuts when in member mode so smart alerts know current bookings
+    for secondary in (bookings, cuts, courses, attendance):
         if secondary is None:
             continue
         try:
@@ -104,6 +135,7 @@ async def async_setup_entry(
             if isinstance(secondary.last_exception, ConfigEntryAuthFailed):
                 raise secondary.last_exception
         except ConfigEntryAuthFailed:
+            await client.async_close()
             raise
         except (UpdateFailed, ConfigEntryNotReady) as err:
             _LOGGER.warning(
@@ -137,17 +169,30 @@ async def async_setup_entry(
 async def async_unload_entry(
     hass: HomeAssistant, entry: PlanetFitnessConfigEntry
 ) -> bool:
-    """Unload a Planet Fitness España config entry cleanly."""
+    """Unload a Planet Fitness España config entry cleanly and close its session."""
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
+        if hasattr(entry, "runtime_data") and entry.runtime_data is not None:
+            await entry.runtime_data.client.async_close()
         remaining = [
             e
             for e in hass.config_entries.async_entries(DOMAIN)
-            if e.entry_id != entry.entry_id and hasattr(e, "runtime_data") and e.runtime_data is not None
+            if e.entry_id != entry.entry_id
+            and hasattr(e, "runtime_data")
+            and e.runtime_data is not None
         ]
         if not remaining:
             await async_unregister_services(hass)
     return unload_ok
+
+
+async def async_remove_entry(
+    hass: HomeAssistant, entry: PlanetFitnessConfigEntry
+) -> None:
+    """Clean up persisted slot storage and write locks when an entry is deleted."""
+    release_write_lock(entry.entry_id)
+    store: Store[dict] = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.cuts_slots")
+    await store.async_remove()
 
 
 async def _async_reload_entry(

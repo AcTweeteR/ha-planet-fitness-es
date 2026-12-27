@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -12,12 +13,17 @@ from custom_components.planet_fitness_es.models import (
     AttendanceSummary,
     BenefitAvailability,
     BenefitSummary,
+    BookingStatus,
+    CancellationPolicyStatus,
     CancellationRule,
     ClubOccupancy,
+    CostClassification,
     CourseSession,
     MemberBooking,
+    MembershipSummary,
     OccupancyLevel,
     OpeningHourEntry,
+    PricingInfo,
     SlotAvailabilityStatus,
     StudioDetail,
     StudioSummary,
@@ -65,7 +71,9 @@ def make_slot(
     )
 
 
-def make_studio_detail(studio_id: int = DEMO_STUDIO_ID, name: str = DEMO_STUDIO_NAME) -> StudioDetail:
+def make_studio_detail(
+    studio_id: int = DEMO_STUDIO_ID, name: str = DEMO_STUDIO_NAME
+) -> StudioDetail:
     return StudioDetail(
         studio_id=studio_id,
         name=name,
@@ -96,6 +104,8 @@ def make_occupancy(revealed: bool = False) -> ClubOccupancy:
             "MONDAY": (
                 UtilizationHour(hour=10, percentage=30, is_historic=True),
                 UtilizationHour(hour=11, percentage=45, is_historic=True),
+                UtilizationHour(hour=12, percentage=25, is_historic=True),
+                UtilizationHour(hour=13, percentage=20, is_historic=True),
             )
         },
     )
@@ -110,8 +120,13 @@ def make_availability(
     status: SlotAvailabilityStatus | None = None,
     usable: bool | None = True,
     cost_amount: float | None = 0.0,
+    pricing: PricingInfo | None = None,
 ) -> BenefitAvailability:
-    actual_slots = slots if slots is not None else (make_slot(studio_id=studio_id, benefit_id=benefit_id),)
+    actual_slots = (
+        slots
+        if slots is not None
+        else (make_slot(studio_id=studio_id, benefit_id=benefit_id),)
+    )
     actual_status = (
         status
         if status is not None
@@ -121,6 +136,20 @@ def make_availability(
             else SlotAvailabilityStatus.AGENDA_NOT_PUBLISHED
         )
     )
+    if pricing is None:
+        if cost_amount is None:
+            pricing = PricingInfo(classification=CostClassification.UNKNOWN)
+        else:
+            dec = Decimal(str(cost_amount)).quantize(Decimal("0.01"))
+            pricing = PricingInfo(
+                classification=(
+                    CostClassification.INCLUDED_IN_MEMBERSHIP
+                    if dec == Decimal(0)
+                    else CostClassification.PAID
+                ),
+                amount=dec,
+                currency="EUR",
+            )
     return BenefitAvailability(
         studio_id=studio_id,
         benefit_id=benefit_id,
@@ -132,55 +161,87 @@ def make_availability(
         horizon_days=14,
         booking_url=build_portal_url(f"/appointment/{benefit_id}"),
         usable=usable,
-        cost_amount=cost_amount,
-        cost_currency="EUR",
+        pricing=pricing,
         checked_at=datetime.now(UTC),
     )
 
 
-def make_course(studio_id: int = DEMO_STUDIO_ID, studio_name: str = DEMO_STUDIO_NAME) -> CourseSession:
+def make_course(
+    studio_id: int = DEMO_STUDIO_ID,
+    studio_name: str = DEMO_STUDIO_NAME,
+    *,
+    course_id: int = 300001,
+    name: str = "CORE",
+    booked_participants: int = 8,
+    max_participants: int = 12,
+    waiting_list_active: bool = False,
+    canceled: bool = False,
+    pricing: PricingInfo | None = None,
+) -> CourseSession:
     tz = parse_zone("Europe/Madrid")
-    start = (datetime.now(tz) + timedelta(hours=3)).replace(minute=0, second=0, microsecond=0)
+    start = (datetime.now(tz) + timedelta(hours=3)).replace(
+        minute=0, second=0, microsecond=0
+    )
     return CourseSession(
-        course_id=300001,
+        course_id=course_id,
         benefit_id=300010,
-        name="CORE",
+        name=name,
         start=start,
         end=start + timedelta(minutes=30),
         studio_id=studio_id,
         studio_name=studio_name,
         description="Entrenamiento de core",
-        booked_participants=8,
-        max_participants=12,
-        waiting_list_active=False,
-        canceled=False,
+        booked_participants=booked_participants,
+        max_participants=max_participants,
+        waiting_list_active=waiting_list_active,
+        canceled=canceled,
+        bookable=not canceled,
+        pricing=pricing
+        or PricingInfo(
+            classification=CostClassification.INCLUDED_IN_MEMBERSHIP,
+            amount=Decimal("0.00"),
+            currency="EUR",
+        ),
     )
 
 
 def make_booking(
     *,
     booking_id: str = "bk-demo-1",
-    numeric_id: int = 9001,
+    numeric_id: int | None = 9001,
     title: str = "PF Cuts Hombre",
+    item_type: str = "APPOINTMENT",
     start: datetime | None = None,
     end: datetime | None = None,
-    studio_id: int = DEMO_STUDIO_ID,
-    studio_name: str = DEMO_STUDIO_NAME,
+    studio_id: int | None = DEMO_STUDIO_ID,
+    studio_name: str | None = DEMO_STUDIO_NAME,
+    benefit_id: int | None = DEMO_BENEFIT_MEN_ID,
+    course_id: int | None = None,
+    resource_ids: tuple[int, ...] = (501,),
+    status: str = "BOOKED",
+    booking_status: BookingStatus = BookingStatus.BOOKED,
+    cancelable: bool | None = True,
 ) -> MemberBooking:
     tz = parse_zone("Europe/Madrid")
-    st = start or (datetime.now(tz) + timedelta(days=2)).replace(minute=0, second=0, microsecond=0)
+    st = start or (datetime.now(tz) + timedelta(days=2)).replace(
+        minute=0, second=0, microsecond=0
+    )
     en = end or (st + timedelta(minutes=20))
     return MemberBooking(
         booking_id=booking_id,
         numeric_id=numeric_id,
         title=title,
-        item_type="APPOINTMENT",
+        item_type=item_type,
         start=st,
         end=en,
         studio_id=studio_id,
         studio_name=studio_name,
-        status="BOOKED",
-        cancelable=True,
+        benefit_id=benefit_id,
+        course_id=course_id,
+        resource_ids=resource_ids,
+        status=status,
+        booking_status=booking_status,
+        cancelable=cancelable,
     )
 
 
@@ -197,10 +258,13 @@ def build_mock_client(
     client = MagicMock()
     client.is_member_mode = member_mode
     client.request_count = 4
+    client.async_close = AsyncMock(return_value=None)
     client.async_get_studios = AsyncMock(
         return_value=[
             StudioSummary(DEMO_STUDIO_ID, DEMO_STUDIO_NAME, "Europe/Madrid", "Madrid"),
-            StudioSummary(DEMO_STUDIO_2_ID, DEMO_STUDIO_2_NAME, "Europe/Madrid", "Valencia"),
+            StudioSummary(
+                DEMO_STUDIO_2_ID, DEMO_STUDIO_2_NAME, "Europe/Madrid", "Valencia"
+            ),
         ]
     )
     client.async_get_studio_detail = AsyncMock(
@@ -208,6 +272,17 @@ def build_mock_client(
     )
     client.async_get_occupancy = AsyncMock(
         return_value=make_occupancy(revealed=occupancy_revealed)
+    )
+    client.async_get_membership_summary = AsyncMock(
+        return_value=(
+            MembershipSummary(
+                plan_name="PF Demo Plan",
+                renewal_date=date.today() + timedelta(days=20),
+                active=True,
+            )
+            if member_mode
+            else None
+        )
     )
     client.async_get_benefits = AsyncMock(
         return_value=[
@@ -219,7 +294,9 @@ def build_mock_client(
         side_effect=lambda sid, bid, **kw: make_availability(
             studio_id=sid,
             benefit_id=bid,
-            benefit_name="PF Cuts Hombre" if bid == DEMO_BENEFIT_MEN_ID else "PF CUTS Mujer",
+            benefit_name=(
+                "PF Cuts Hombre" if bid == DEMO_BENEFIT_MEN_ID else "PF CUTS Mujer"
+            ),
             slots=slots,
         )
     )
@@ -233,17 +310,21 @@ def build_mock_client(
         return_value=list(bookings) if bookings is not None else [make_booking()]
     )
     client.async_get_cancellation_rule = AsyncMock(
-        return_value=CancellationRule(can_cancel=True)
+        return_value=CancellationRule(
+            status=CancellationPolicyStatus.ALLOWED, can_cancel=True
+        )
     )
     client.async_book_single_appointment = AsyncMock(return_value={"status": "BOOKED"})
     client.async_book_course = AsyncMock(return_value={"status": "BOOKED"})
     client.async_cancel_booking = AsyncMock(return_value=None)
     client.async_get_attendance_summary = AsyncMock(
         return_value=AttendanceSummary(
+            visits_this_week=2,
             visits_30_days=9,
             visits_year=64,
             current_week_streak=5,
             last_visit_date=date.today() - timedelta(days=1),
+            days_since_last_visit=1,
             checked_at=datetime.now(UTC),
         )
     )

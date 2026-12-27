@@ -30,6 +30,14 @@
           "benefit_ids": "Servicios supervisados"
         }
       },
+      "reconfigure": {
+        "title": "Reconfigurar Planet Fitness España",
+        "description": "Cambia entre modo público y cuenta de socio, cambia de gimnasio o actualiza los servicios PF Cuts sin perder tu configuración actual.",
+        "data": {
+          "auth_mode": "Modo de conexión",
+          "change_club": "Seleccionar otro club"
+        }
+      },
       "reauth_confirm": {
         "title": "Reautenticar Planet Fitness España",
         "description": "Tu sesión o credenciales han caducado. Vuelve a iniciar sesión para recuperar el acceso a miembro.planetfitness.es.",
@@ -49,7 +57,7 @@
     },
     "abort": {
       "already_configured": "Este club o cuenta de socio ya está configurado.",
-      "cannot_connect": "No se pudieron cargar los clubes desde miembro.planetfitness.es.",
+      "cannot_connect": "No se pudieron cargar los datos desde miembro.planetfitness.es.",
       "reauth_successful": "Reautenticación completada correctamente.",
       "reconfigure_successful": "Configuración actualizada.",
       "wrong_account": "La configuración no coincide con la cuenta o club original."
@@ -59,13 +67,17 @@
     "step": {
       "init": {
         "title": "Opciones de Planet Fitness España",
-        "description": "Ajusta las frecuencias de consulta, el horizonte de búsqueda de PF Cuts y las opciones de cuenta de socio.",
+        "description": "Ajusta las frecuencias de consulta, el horizonte de búsqueda de PF Cuts, los avisos inteligentes y las opciones de cuenta de socio.",
         "data": {
           "cuts_scan_interval": "Intervalo de consulta de PF Cuts",
           "horizon_days": "Horizonte de búsqueda de PF Cuts (días)",
           "cuts_weekdays": "Días preferidos para PF Cuts y avisos",
           "cuts_time_from": "Hora mínima PF Cuts (HH:MM)",
           "cuts_time_to": "Hora máxima PF Cuts (HH:MM)",
+          "alert_mode": "Modo de avisos de PF Cuts",
+          "alert_cooldown_minutes": "Enfriamiento entre avisos (minutos, 0 = sin límite)",
+          "alert_max_days": "Ventana de días para modo 'Próximos días'",
+          "alert_group_slots": "Agrupar varios huecos nuevos en un solo evento",
           "club_scan_interval": "Intervalo de club y aforo",
           "courses_scan_interval": "Intervalo de clases",
           "bookings_scan_interval": "Intervalo de Mis reservas",
@@ -76,6 +88,34 @@
     },
     "error": {
       "invalid_time_range": "Introduce horas válidas en formato HH:MM con la hora inicial menor o igual que la final."
+    }
+  },
+  "selector": {
+    "auth_mode": {
+      "options": {
+        "public": "Club público (sin credenciales)",
+        "member": "Cuenta de socio (miembro.planetfitness.es)"
+      }
+    },
+    "weekdays": {
+      "options": {
+        "mon": "Lunes",
+        "tue": "Martes",
+        "wed": "Miércoles",
+        "thu": "Jueves",
+        "fri": "Viernes",
+        "sat": "Sábado",
+        "sun": "Domingo"
+      }
+    },
+    "alert_mode": {
+      "options": {
+        "preferred": "Solo huecos dentro de mis preferencias de día y hora",
+        "any": "Cualquier hueco nuevo en el horizonte",
+        "before_next_booking": "Solo huecos anteriores a mi próxima reserva",
+        "next_days": "Solo huecos para los próximos días configurados",
+        "best_only": "Solo el mejor hueco compatible (más próximo)"
+      }
     }
   },
   "entity": {
@@ -90,6 +130,9 @@
     "calendar": {
       "club_classes": {
         "name": "Clases del club"
+      },
+      "cuts_slots": {
+        "name": "Huecos disponibles PF Cuts"
       },
       "member_bookings": {
         "name": "Mis reservas"
@@ -124,6 +167,8 @@
           "low": "Bajo",
           "normal": "Normal",
           "high": "Alto",
+          "very_high": "Muy alto",
+          "closed": "Cerrado",
           "not_published": "No publicado por el club"
         }
       },
@@ -136,6 +181,9 @@
       "club_next_hours_change": {
         "name": "Próxima apertura o cierre"
       },
+      "membership_plan": {
+        "name": "Plan de membresía"
+      },
       "club_next_class": {
         "name": "Próxima clase"
       },
@@ -144,6 +192,9 @@
       },
       "member_bookings_count": {
         "name": "Reservas próximas"
+      },
+      "attendance_visits_week": {
+        "name": "Visitas (esta semana)"
       },
       "attendance_visits_30d": {
         "name": "Visitas (últimos 30 días)"
@@ -156,6 +207,9 @@
       },
       "attendance_last_visit": {
         "name": "Última visita"
+      },
+      "attendance_days_since_visit": {
+        "name": "Días desde la última visita"
       }
     }
   }

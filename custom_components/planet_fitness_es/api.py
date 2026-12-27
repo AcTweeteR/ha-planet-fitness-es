@@ -3,8 +3,9 @@
 Protocol conventions for MySports/Magicline session login, active check-ins, and
 courses endpoints draw from homeassistant-MySports (MIT License, Copyright 2026 Jonas),
 rewritten completely for async aiohttp against Spain's official white-label portal
-https://miembro.planetfitness.es with dynamic tenant discovery, TLS verification,
-strict concurrency limiting, Retry-After handling, and zero retries on write operations.
+https://miembro.planetfitness.es with dynamic tenant discovery, per-client cookie
+isolation, TLS verification, strict concurrency limiting, static metadata caching,
+Retry-After handling, strict pricing/cancellation parsing, and zero retries on writes.
 """
 
 from __future__ import annotations
@@ -12,9 +13,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import json
 import logging
 import random
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 from urllib.parse import urlparse
 
@@ -35,6 +38,7 @@ from .const import (
     PROVIDER_MAX_RANGE_DAYS,
     REQUEST_TIMEOUT_SECONDS,
     SESSION_TTL_HOURS,
+    STATIC_CACHE_TTL_HOURS,
 )
 from .hours import build_club_hours
 from .models import (
@@ -42,13 +46,18 @@ from .models import (
     AttendanceSummary,
     BenefitAvailability,
     BenefitSummary,
+    BookingStatus,
+    CancellationPolicyStatus,
     CancellationRule,
     ClosingPeriod,
     ClubOccupancy,
+    CostClassification,
     CourseSession,
     MemberBooking,
+    MembershipSummary,
     OccupancyLevel,
     OpeningHourEntry,
+    PricingInfo,
     SlotAvailabilityStatus,
     StudioDetail,
     StudioSummary,
@@ -56,6 +65,10 @@ from .models import (
     WhitelabelConfig,
     build_portal_url,
     opaque_hash,
+    parse_booking_status,
+    parse_currency,
+    parse_decimal_amount,
+    parse_hhmm_strict,
     parse_magicline_date,
     parse_magicline_datetime,
     parse_zone,
@@ -112,6 +125,89 @@ def _ensure_official_url(url: str) -> None:
         raise PlanetFitnessError("Refusing request to non-official host")
 
 
+def _parse_pricing_info(
+    booking_info: Any,
+    *,
+    booking_option_type: str | None = None,
+    default_currency: str = "EUR",
+) -> PricingInfo:
+    """Parse provider pricing strictly; never coerce an unknown price to zero."""
+    if not isinstance(booking_info, dict):
+        if booking_option_type == "USAGE_REQUIRES_CONTINGENT":
+            return PricingInfo(
+                classification=CostClassification.INCLUDED_IN_MEMBERSHIP,
+                amount=Decimal("0.00"),
+                currency=default_currency,
+            )
+        return PricingInfo(classification=CostClassification.UNKNOWN)
+
+    money = booking_info.get("money")
+    price_tax = booking_info.get("priceAndTaxInformation")
+    usable = booking_info.get("usable")
+
+    if isinstance(money, dict):
+        amount = parse_decimal_amount(money.get("amount"))
+        currency = parse_currency(money.get("currency")) or parse_currency(
+            money.get("currencyCode")
+        )
+        if amount is None or currency is None:
+            return PricingInfo(classification=CostClassification.UNKNOWN)
+        classification = (
+            CostClassification.FREE
+            if amount == Decimal("0.00")
+            else CostClassification.PAID
+        )
+        return PricingInfo(
+            classification=classification, amount=amount, currency=currency
+        )
+
+    if money is not None:
+        return PricingInfo(classification=CostClassification.UNKNOWN)
+
+    if isinstance(price_tax, dict):
+        gross = parse_decimal_amount(
+            price_tax.get("grossPrice") or price_tax.get("amount")
+        )
+        currency = parse_currency(price_tax.get("currency")) or parse_currency(
+            price_tax.get("currencyCode")
+        )
+        if gross is None or currency is None:
+            return PricingInfo(classification=CostClassification.UNKNOWN)
+        classification = (
+            CostClassification.FREE
+            if gross == Decimal("0.00")
+            else CostClassification.PAID
+        )
+        return PricingInfo(
+            classification=classification, amount=gross, currency=currency
+        )
+
+    # Explicit membership inclusion verified on miembro.planetfitness.es:
+    # bookingInfo={"state": "MEMBER_ONLY", "money": null, "priceAndTaxInformation": null, "usable": true}
+    if usable is True and price_tax is None:
+        return PricingInfo(
+            classification=CostClassification.INCLUDED_IN_MEMBERSHIP,
+            amount=Decimal("0.00"),
+            currency=default_currency,
+        )
+
+    return PricingInfo(classification=CostClassification.UNKNOWN)
+
+
+def _extract_resource_ids(entry: dict[str, Any]) -> tuple[int, ...]:
+    ids: list[int] = [
+        int(loc["id"])
+        for loc in entry.get("locations") or []
+        if isinstance(loc, dict) and loc.get("id") is not None
+    ]
+    ids.extend(
+        int(emp["id"])
+        for emp in entry.get("employees") or []
+        if isinstance(emp, dict) and emp.get("id") is not None
+    )
+    return tuple(sorted(set(ids)))
+
+
 class PlanetFitnessClient:
     """Async API client strictly scoped to https://miembro.planetfitness.es."""
 
@@ -121,23 +217,47 @@ class PlanetFitnessClient:
         email: str | None = None,
         password: str | None = None,
         base_url: str = PORTAL_BASE_URL,
+        *,
+        owns_session: bool = False,
     ) -> None:
         _ensure_official_url(base_url)
         self._session = session
+        self._owns_session = owns_session
         self._base_url = base_url.rstrip("/")
         self._email = email.strip() if email else None
         self._password = password
         self._semaphore = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
         self._auth_lock = asyncio.Lock()
+        self._auth_generation: int = 0
         self._whitelabel: WhitelabelConfig | None = None
         self._authenticated_until: datetime | None = None
         self._bearer_token: str | None = None
         self._cookies: dict[str, str] = {}
+        self._studio_detail_cache: dict[int, tuple[datetime, StudioDetail]] = {}
+        self._occupancy_static_cache: dict[
+            int,
+            tuple[
+                datetime,
+                bool,
+                tuple[int | None, int | None],
+                dict[str, tuple[UtilizationHour, ...]],
+            ],
+        ] = {}
         self.request_count: int = 0
 
     @property
     def is_member_mode(self) -> bool:
         return bool(self._email and self._password)
+
+    async def async_close(self) -> None:
+        """Close owned isolated aiohttp session cleanly on unload."""
+        if self._owns_session and not self._session.closed:
+            await self._session.close()
+
+    def clear_caches(self) -> None:
+        """Invalidate cached static metadata (e.g. after reauth/reconfigure)."""
+        self._studio_detail_cache.clear()
+        self._occupancy_static_cache.clear()
 
     def _base_headers(self) -> dict[str, str]:
         headers = {
@@ -182,21 +302,37 @@ class PlanetFitnessClient:
         )
         return self._whitelabel
 
-    async def async_login(self, force: bool = False) -> None:
-        """Authenticate against https://miembro.planetfitness.es/login."""
+    async def async_login(
+        self, force: bool = False, *, failed_generation: int | None = None
+    ) -> None:
+        """Authenticate against https://miembro.planetfitness.es/login (stampede-safe)."""
         if not self.is_member_mode:
             raise PlanetFitnessAuthError("Member credentials are not configured")
 
         async with self._auth_lock:
             now = datetime.now(UTC)
+            # If another concurrent caller already refreshed auth after our 401, reuse it
+            if (
+                failed_generation is not None
+                and self._auth_generation > failed_generation
+                and self._authenticated_until is not None
+                and now < self._authenticated_until
+            ):
+                return
             if (
                 not force
+                and failed_generation is None
                 and self._authenticated_until is not None
                 and now < self._authenticated_until
             ):
                 return
 
             await self.async_discover_whitelabel()
+            # Clear stale token/cookies before re-authenticating
+            self._bearer_token = None
+            self._authenticated_until = None
+            self._cookies.clear()
+
             raw_creds = f"{self._email}:{self._password}".encode()
             basic = base64.b64encode(raw_creds).decode("ascii")
             headers = self._base_headers()
@@ -215,10 +351,10 @@ class PlanetFitnessClient:
                         url, json=payload, headers=headers, timeout=timeout
                     ) as resp:
                         if resp.status == 401:
-                            self._authenticated_until = None
-                            raise PlanetFitnessAuthError("Invalid Planet Fitness credentials")
+                            raise PlanetFitnessAuthError(
+                                "Invalid Planet Fitness credentials"
+                            )
                         if resp.status == 403:
-                            self._authenticated_until = None
                             raise PlanetFitnessPermissionError(
                                 "Account login forbidden by provider"
                             )
@@ -237,27 +373,27 @@ class PlanetFitnessClient:
                             raise PlanetFitnessTransientError(
                                 f"Unexpected login status HTTP {resp.status}"
                             )
-                        # Capture session cookies returned by the portal
                         for name, morsel in resp.cookies.items():
                             self._cookies[name] = morsel.value
-                        # Some deployments also return a bearer token header/body
                         auth_hdr = resp.headers.get("Authorization", "")
                         if auth_hdr.lower().startswith("bearer "):
                             self._bearer_token = auth_hdr.split(" ", 1)[1].strip()
-                        elif resp.content_length and resp.content_length > 0:
-                            try:
-                                body = await resp.json(content_type=None)
-                                if isinstance(body, dict) and isinstance(
-                                    body.get("token"), str
-                                ):
-                                    self._bearer_token = body["token"]
-                            except (ValueError, aiohttp.ContentTypeError):
-                                _LOGGER.debug("Login response had no JSON token body")
+                        else:
+                            # Handle Transfer-Encoding: chunked where content_length is None
+                            raw_body = (await resp.text()).strip()
+                            if raw_body:
+                                with contextlib.suppress(ValueError, TypeError):
+                                    parsed_body = json.loads(raw_body)
+                                    if isinstance(parsed_body, dict) and isinstance(
+                                        parsed_body.get("token"), str
+                                    ):
+                                        self._bearer_token = parsed_body["token"]
             except (TimeoutError, aiohttp.ClientError) as err:
                 raise PlanetFitnessTransientError(
                     f"Connection error during login: {err.__class__.__name__}"
                 ) from err
 
+            self._auth_generation += 1
             self._authenticated_until = now + timedelta(hours=SESSION_TTL_HOURS)
 
     async def _request_json(
@@ -271,6 +407,7 @@ class PlanetFitnessClient:
         include_tenant_headers: bool = True,
         allow_retry: bool = True,
         allow_404: bool = False,
+        allow_403: bool = False,
     ) -> Any:
         """Execute an HTTP request with TLS, concurrency control, and safe retries."""
         if include_tenant_headers and self._whitelabel is None:
@@ -287,6 +424,7 @@ class PlanetFitnessClient:
         reauth_attempted = False
 
         for attempt in range(max_attempts):
+            auth_gen_before = self._auth_generation
             headers = (
                 self._base_headers()
                 if include_tenant_headers
@@ -316,14 +454,20 @@ class PlanetFitnessClient:
                             self._cookies[name] = morsel.value
 
                         if resp.status == 401:
+                            self._authenticated_until = None
                             if require_auth and not reauth_attempted and not is_write:
                                 reauth_attempted = True
-                                self._authenticated_until = None
-                                await self.async_login(force=True)
+                                await self.async_login(
+                                    failed_generation=auth_gen_before
+                                )
                                 continue
-                            raise PlanetFitnessAuthError("Authentication expired or invalid")
+                            raise PlanetFitnessAuthError(
+                                "Authentication expired or invalid"
+                            )
 
                         if resp.status == 403:
+                            if allow_403:
+                                return None
                             raise PlanetFitnessPermissionError(
                                 f"Access forbidden for {path}"
                             )
@@ -369,8 +513,8 @@ class PlanetFitnessClient:
                         if not text.strip():
                             return None
                         try:
-                            return await resp.json(content_type=None)
-                        except Exception as err:
+                            return json.loads(text)
+                        except ValueError as err:
                             raise PlanetFitnessUnexpectedResponseError(
                                 f"Malformed JSON from {path}"
                             ) from err
@@ -415,8 +559,19 @@ class PlanetFitnessClient:
             )
         return sorted(studios, key=lambda s: s.name.lower())
 
-    async def async_get_studio_detail(self, studio_id: int) -> StudioDetail:
-        """Fetch studio details including opening hours and closing dates."""
+    async def async_get_studio_detail(
+        self, studio_id: int, *, use_cache: bool = True
+    ) -> StudioDetail:
+        """Fetch studio details including opening hours and closures (cached 6h)."""
+        now = datetime.now(UTC)
+        cached = self._studio_detail_cache.get(studio_id)
+        if (
+            use_cache
+            and cached is not None
+            and now - cached[0] < timedelta(hours=STATIC_CACHE_TTL_HOURS)
+        ):
+            return cached[1]
+
         data = await self._request_json("GET", f"/nox/public/v1/studios/{studio_id}")
         if not isinstance(data, dict) or "id" not in data:
             raise PlanetFitnessUnexpectedResponseError("Invalid studio detail payload")
@@ -448,13 +603,15 @@ class PlanetFitnessClient:
             if start_d and end_d:
                 closing.append(ClosingPeriod(start_date=start_d, end_date=end_d))
 
-        return StudioDetail(
+        detail = StudioDetail(
             studio_id=int(data["id"]),
             name=str(data.get("name") or f"Club {studio_id}").strip(),
             zone_id=str(data.get("zoneId") or DEFAULT_TIMEZONE),
             opening_hours=tuple(opening),
             closing_periods=tuple(closing),
         )
+        self._studio_detail_cache[studio_id] = (now, detail)
+        return detail
 
     async def async_verify_member_account(self) -> tuple[str, int | None]:
         """Verify member credentials and return (opaque_account_hash, home_studio_id).
@@ -490,6 +647,35 @@ class PlanetFitnessClient:
         tenant = self._whitelabel.tenant_name if self._whitelabel else DEFAULT_TENANT
         return opaque_hash(f"{tenant}:{raw_identity}"), home_studio_id
 
+    async def async_get_membership_summary(self) -> MembershipSummary | None:
+        """Fetch optional non-sensitive membership summary (plan name & renewal date)."""
+        if not self.is_member_mode:
+            return None
+        data = await self._request_json(
+            "GET",
+            "/nox/v1/customercenter/contract/active/main",
+            require_auth=True,
+            allow_404=True,
+            allow_403=True,
+        )
+        if not isinstance(data, dict):
+            return None
+        plan_name = (
+            str(data["rateName"]).strip()
+            if isinstance(data.get("rateName"), str) and data["rateName"].strip()
+            else (
+                str(data["name"]).strip()
+                if isinstance(data.get("name"), str) and data["name"].strip()
+                else None
+            )
+        )
+        renewal = (
+            parse_magicline_date(data.get("endDate"))
+            or parse_magicline_date(data.get("nextRenewalDate"))
+            or parse_magicline_date(data.get("lastPossibleCancelationDate"))
+        )
+        return MembershipSummary(plan_name=plan_name, renewal_date=renewal, active=True)
+
     # ------------------------------------------------------------------
     # PF Cuts / single-appointment benefits
     # ------------------------------------------------------------------
@@ -521,7 +707,7 @@ class PlanetFitnessClient:
                     benefit_id=int(item["id"]),
                     name=str(item.get("name") or f"Servicio {item['id']}").strip(),
                     duration_minutes=(
-                        int(item["duration"])
+                        item["duration"]
                         if isinstance(item.get("duration"), int)
                         else None
                     ),
@@ -555,10 +741,10 @@ class PlanetFitnessClient:
 
         collected_slots: dict[str, AppointmentSlot] = {}
         resolved_name = benefit_name or f"Servicio {benefit_id}"
+        category_key: str | None = None
         duration_minutes: int | None = None
         usable: bool | None = None
-        cost_amount: float | None = None
-        cost_currency: str | None = None
+        pricing = PricingInfo()
         upcoming_dt: datetime | None = None
 
         cursor = first_day
@@ -582,18 +768,15 @@ class PlanetFitnessClient:
                 )
             if payload.get("name"):
                 resolved_name = str(payload["name"]).strip()
+            if payload.get("categoryKey"):
+                category_key = str(payload["categoryKey"]).strip()
             if isinstance(payload.get("duration"), int):
                 duration_minutes = payload["duration"]
             booking_info = payload.get("bookingInfo")
             if isinstance(booking_info, dict):
                 if isinstance(booking_info.get("usable"), bool):
                     usable = booking_info["usable"]
-                money = booking_info.get("money")
-                if isinstance(money, dict) and money.get("amount") is not None:
-                    with contextlib.suppress(TypeError, ValueError):
-                        cost_amount = float(money["amount"])
-                    if money.get("currency"):
-                        cost_currency = str(money["currency"])
+                pricing = _parse_pricing_info(booking_info)
             if payload.get("upcomingAppointmentDateTime"):
                 parsed_up = parse_magicline_datetime(
                     payload["upcomingAppointmentDateTime"], zone_id
@@ -660,9 +843,9 @@ class PlanetFitnessClient:
             next_available_slot=next_slot,
             horizon_days=horizon_days,
             booking_url=build_portal_url(f"/appointment/{benefit_id}"),
+            category_key=category_key,
             usable=usable,
-            cost_amount=cost_amount,
-            cost_currency=cost_currency,
+            pricing=pricing,
             checked_at=datetime.now(UTC),
         )
 
@@ -680,7 +863,12 @@ class PlanetFitnessClient:
             raw_end = entry.get("endDateTime")
             start = parse_magicline_datetime(raw_start, zone_id)
             end = parse_magicline_datetime(raw_end, zone_id)
-            if not start or not end or not isinstance(raw_start, str) or not isinstance(raw_end, str):
+            if (
+                not start
+                or not end
+                or not isinstance(raw_start, str)
+                or not isinstance(raw_end, str)
+            ):
                 continue
 
             slot_studio_id = studio_id
@@ -688,20 +876,14 @@ class PlanetFitnessClient:
             if isinstance(studio_obj, dict) and studio_obj.get("id") is not None:
                 slot_studio_id = int(studio_obj["id"])
 
-            resource_ids: list[int] = [
-                int(loc["id"])
-                for loc in entry.get("locations") or []
-                if isinstance(loc, dict) and loc.get("id") is not None
+            resource_ids = _extract_resource_ids(entry)
+            labels: list[str] = [
+                emp["displayedName"].strip()
+                for emp in entry.get("employees") or []
+                if isinstance(emp, dict)
+                and isinstance(emp.get("displayedName"), str)
+                and emp["displayedName"].strip()
             ]
-            labels: list[str] = []
-            for emp in entry.get("employees") or []:
-                if isinstance(emp, dict):
-                    if emp.get("id") is not None:
-                        resource_ids.append(int(emp["id"]))
-                    # Use only non-sensitive displayed first name / role if present
-                    disp = emp.get("displayedName")
-                    if isinstance(disp, str) and disp.strip():
-                        labels.append(disp.strip())
 
             slots.append(
                 AppointmentSlot(
@@ -711,7 +893,7 @@ class PlanetFitnessClient:
                     end=end,
                     raw_start=raw_start,
                     raw_end=raw_end,
-                    resource_ids=tuple(resource_ids),
+                    resource_ids=resource_ids,
                     resource_label=", ".join(labels) if labels else None,
                     bookable=bool(entry.get("bookable", True)),
                     already_booked=bool(entry.get("alreadyBooked", False)),
@@ -745,24 +927,97 @@ class PlanetFitnessClient:
         return SlotAvailabilityStatus.NO_SLOTS
 
     # ------------------------------------------------------------------
-    # Club occupancy / utilization
+    # Club occupancy / utilization (with 6h static caching + HH:MM:SS fix)
     # ------------------------------------------------------------------
 
     async def async_get_occupancy(
-        self, studio_id: int, zone_id: str = DEFAULT_TIMEZONE
+        self,
+        studio_id: int,
+        zone_id: str = DEFAULT_TIMEZONE,
+        *,
+        club_open: bool | None = None,
+        use_cache: bool = True,
     ) -> ClubOccupancy:
         """Fetch current & historic utilization if revealed by the club."""
         prefix = "/nox/v1" if self.is_member_mode else "/nox/public/v1"
-        reveal = await self._request_json(
-            "GET",
-            f"{prefix}/studios/{studio_id}/utilization/reveal",
-            require_auth=self.is_member_mode,
-            allow_404=True,
-        )
-        if not isinstance(reveal, dict) or not bool(reveal.get("value")):
+        now = datetime.now(UTC)
+
+        cached_static = self._occupancy_static_cache.get(studio_id)
+        if (
+            use_cache
+            and cached_static is not None
+            and now - cached_static[0] < timedelta(hours=STATIC_CACHE_TTL_HOURS)
+        ):
+            _, revealed, (low_limit, normal_limit), historic_by_day = cached_static
+        else:
+            reveal = await self._request_json(
+                "GET",
+                f"{prefix}/studios/{studio_id}/utilization/reveal",
+                require_auth=self.is_member_mode,
+                allow_404=True,
+            )
+            revealed = isinstance(reveal, dict) and bool(reveal.get("value"))
+            low_limit = None
+            normal_limit = None
+            historic_by_day: dict[str, tuple[UtilizationHour, ...]] = {}
+            if revealed:
+                limits_raw, historic_raw = await asyncio.gather(
+                    self._request_json(
+                        "GET",
+                        f"{prefix}/studios/{studio_id}/utilization/v2/indicator/limits",
+                        require_auth=self.is_member_mode,
+                        allow_404=True,
+                    ),
+                    self._request_json(
+                        "GET",
+                        f"{prefix}/studios/{studio_id}/utilization/v2/historic/week",
+                        require_auth=self.is_member_mode,
+                        allow_404=True,
+                    ),
+                )
+                if isinstance(limits_raw, dict):
+                    val = (
+                        limits_raw.get("value")
+                        if isinstance(limits_raw.get("value"), dict)
+                        else limits_raw
+                    )
+                    if isinstance(
+                        val.get("utilizationIndicatorLowLimitPercentage"), (int, float)
+                    ):
+                        low_limit = int(val["utilizationIndicatorLowLimitPercentage"])
+                    if isinstance(
+                        val.get("utilizationIndicatorNormalLimitPercentage"),
+                        (int, float),
+                    ):
+                        normal_limit = int(
+                            val["utilizationIndicatorNormalLimitPercentage"]
+                        )
+                historic_by_day = self._parse_historic_week(historic_raw, zone_id)
+
+            self._occupancy_static_cache[studio_id] = (
+                now,
+                revealed,
+                (low_limit, normal_limit),
+                historic_by_day,
+            )
+
+        if not revealed:
             return ClubOccupancy(revealed=False, level=OccupancyLevel.NOT_PUBLISHED)
 
-        today_raw, active_raw, limits_raw, historic_raw = await asyncio.gather(
+        # Skip live occupancy polling while the club is explicitly closed
+        if club_open is False:
+            return ClubOccupancy(
+                revealed=True,
+                current_percentage=None,
+                level=OccupancyLevel.CLOSED,
+                active_checkins=None,
+                low_limit=low_limit,
+                normal_limit=normal_limit,
+                today_hourly=(),
+                historic_weekday_hourly=historic_by_day,
+            )
+
+        today_raw, active_raw = await asyncio.gather(
             self._request_json(
                 "GET",
                 f"{prefix}/studios/{studio_id}/utilization/v2/today",
@@ -775,18 +1030,6 @@ class PlanetFitnessClient:
                 require_auth=self.is_member_mode,
                 allow_404=True,
             ),
-            self._request_json(
-                "GET",
-                f"{prefix}/studios/{studio_id}/utilization/v2/indicator/limits",
-                require_auth=self.is_member_mode,
-                allow_404=True,
-            ),
-            self._request_json(
-                "GET",
-                f"{prefix}/studios/{studio_id}/utilization/v2/historic/week",
-                require_auth=self.is_member_mode,
-                allow_404=True,
-            ),
         )
 
         today_bars: list[UtilizationHour] = []
@@ -795,13 +1038,13 @@ class PlanetFitnessClient:
             for row in today_raw:
                 if not isinstance(row, dict):
                     continue
-                st = parse_magicline_datetime(row.get("startTime"), zone_id)
+                hour = self._extract_bar_hour(row, zone_id)
                 pct = row.get("percentage")
-                if st is None or not isinstance(pct, (int, float)):
+                if hour is None or not isinstance(pct, (int, float)):
                     continue
                 is_cur = bool(row.get("current"))
                 bar = UtilizationHour(
-                    hour=st.hour, percentage=round(pct), is_current=is_cur
+                    hour=hour, percentage=round(pct), is_current=is_cur
                 )
                 today_bars.append(bar)
                 if is_cur:
@@ -814,52 +1057,12 @@ class PlanetFitnessClient:
             elif isinstance(active_raw.get("count"), int):
                 active_checkins = active_raw["count"]
 
-        low_limit: int | None = None
-        normal_limit: int | None = None
-        if isinstance(limits_raw, dict):
-            val = limits_raw.get("value") if isinstance(limits_raw.get("value"), dict) else limits_raw
-            if isinstance(val.get("utilizationIndicatorLowLimitPercentage"), (int, float)):
-                low_limit = int(val["utilizationIndicatorLowLimitPercentage"])
-            if isinstance(val.get("utilizationIndicatorNormalLimitPercentage"), (int, float)):
-                normal_limit = int(val["utilizationIndicatorNormalLimitPercentage"])
-
-        level = OccupancyLevel.NOT_PUBLISHED
-        if current_pct is not None:
-            low_t = low_limit if low_limit is not None else 33
-            norm_t = normal_limit if normal_limit is not None else 66
-            if current_pct > norm_t:
-                level = OccupancyLevel.HIGH
-            elif current_pct < low_t:
-                level = OccupancyLevel.LOW
-            else:
-                level = OccupancyLevel.NORMAL
-
-        historic_by_day: dict[str, tuple[UtilizationHour, ...]] = {}
-        if isinstance(historic_raw, dict) and isinstance(historic_raw.get("days"), dict):
-            for day_name, entries in historic_raw["days"].items():
-                if not isinstance(entries, list):
-                    continue
-                bars: list[UtilizationHour] = []
-                for row in entries:
-                    if not isinstance(row, dict):
-                        continue
-                    hour = row.get("hour")
-                    if hour is None and isinstance(row.get("startTime"), str):
-                        dt = parse_magicline_datetime(row["startTime"], zone_id)
-                        hour = dt.hour if dt else None
-                    pct = row.get("percentage")
-                    if isinstance(hour, int) and isinstance(pct, (int, float)):
-                        bars.append(
-                            UtilizationHour(
-                                hour=hour,
-                                percentage=round(pct),
-                                is_historic=True,
-                            )
-                        )
-                if bars:
-                    historic_by_day[str(day_name).upper()] = tuple(
-                        sorted(bars, key=lambda b: b.hour)
-                    )
+        level = self._classify_occupancy_level(
+            current_pct=current_pct,
+            low_limit=low_limit,
+            normal_limit=normal_limit,
+            club_open=club_open,
+        )
 
         return ClubOccupancy(
             revealed=True,
@@ -871,6 +1074,79 @@ class PlanetFitnessClient:
             today_hourly=tuple(sorted(today_bars, key=lambda b: b.hour)),
             historic_weekday_hourly=historic_by_day,
         )
+
+    @staticmethod
+    def _extract_bar_hour(row: dict[str, Any], zone_id: str) -> int | None:
+        if isinstance(row.get("hour"), int) and 0 <= row["hour"] <= 23:
+            return row["hour"]
+        raw_st = row.get("startTime")
+        if isinstance(raw_st, str):
+            parsed_t = parse_hhmm_strict(raw_st)
+            if parsed_t is not None:
+                return parsed_t.hour
+            dt = parse_magicline_datetime(raw_st, zone_id)
+            if dt is not None:
+                return dt.hour
+        return None
+
+    @classmethod
+    def _parse_historic_week(
+        cls, historic_raw: Any, zone_id: str
+    ) -> dict[str, tuple[UtilizationHour, ...]]:
+        historic_by_day: dict[str, tuple[UtilizationHour, ...]] = {}
+        days_map = (
+            historic_raw.get("days")
+            if isinstance(historic_raw, dict)
+            and isinstance(historic_raw.get("days"), dict)
+            else (historic_raw if isinstance(historic_raw, dict) else None)
+        )
+        if not isinstance(days_map, dict):
+            return historic_by_day
+        for day_name, entries in days_map.items():
+            if not isinstance(entries, list):
+                continue
+            bars: list[UtilizationHour] = []
+            for row in entries:
+                if not isinstance(row, dict):
+                    continue
+                hour = cls._extract_bar_hour(row, zone_id)
+                pct = row.get("percentage")
+                if hour is not None and isinstance(pct, (int, float)):
+                    bars.append(
+                        UtilizationHour(
+                            hour=hour, percentage=round(pct), is_historic=True
+                        )
+                    )
+            if bars:
+                historic_by_day[str(day_name).upper()] = tuple(
+                    sorted(bars, key=lambda b: b.hour)
+                )
+        return historic_by_day
+
+    @staticmethod
+    def _classify_occupancy_level(
+        *,
+        current_pct: int | None,
+        low_limit: int | None,
+        normal_limit: int | None,
+        club_open: bool | None,
+    ) -> OccupancyLevel:
+        if current_pct is None:
+            return (
+                OccupancyLevel.CLOSED
+                if club_open is False
+                else OccupancyLevel.NOT_PUBLISHED
+            )
+        low_t = low_limit if low_limit is not None else 33
+        norm_t = normal_limit if normal_limit is not None else 66
+        very_high_t = max(85, norm_t + 15)
+        if current_pct >= very_high_t:
+            return OccupancyLevel.VERY_HIGH
+        if current_pct > norm_t:
+            return OccupancyLevel.HIGH
+        if current_pct < low_t:
+            return OccupancyLevel.LOW
+        return OccupancyLevel.NORMAL
 
     # ------------------------------------------------------------------
     # Courses / group classes
@@ -909,7 +1185,9 @@ class PlanetFitnessClient:
             cid = int(item["id"])
             bid = int(item["benefitId"]) if item.get("benefitId") is not None else None
             name = str(item.get("name") or "Clase").strip()
-            desc = str(item["description"]).strip() if item.get("description") else None
+            desc = (
+                str(item["description"]).strip() if item.get("description") else None
+            )
             booked = (
                 item["bookedParticipants"]
                 if isinstance(item.get("bookedParticipants"), int)
@@ -921,7 +1199,17 @@ class PlanetFitnessClient:
                 else None
             )
             wl_active = bool(item.get("waitingListActive", False))
-            canceled = bool(item.get("canceled") or item.get("appointmentStatus") == "CANCELED")
+            canceled = bool(
+                item.get("canceled") or item.get("appointmentStatus") == "CANCELED"
+            )
+            pricing = _parse_pricing_info(
+                item.get("bookingInfo"),
+                booking_option_type=(
+                    str(item["benefitBookingOptionType"])
+                    if item.get("benefitBookingOptionType")
+                    else None
+                ),
+            )
             for slot in item.get("slots") or []:
                 if not isinstance(slot, dict):
                     continue
@@ -929,7 +1217,9 @@ class PlanetFitnessClient:
                 en = parse_magicline_datetime(slot.get("endDateTime"), zone_id)
                 if not st or not en:
                     continue
-                st_studio = slot.get("studio") if isinstance(slot.get("studio"), dict) else {}
+                st_studio = (
+                    slot.get("studio") if isinstance(slot.get("studio"), dict) else {}
+                )
                 sessions.append(
                     CourseSession(
                         course_id=cid,
@@ -945,6 +1235,7 @@ class PlanetFitnessClient:
                         waiting_list_active=wl_active,
                         canceled=canceled,
                         bookable=bool(slot.get("bookable", not canceled)),
+                        pricing=pricing,
                     )
                 )
         return sorted(sessions, key=lambda c: (c.start, c.course_id))
@@ -954,7 +1245,11 @@ class PlanetFitnessClient:
     # ------------------------------------------------------------------
 
     async def async_get_bookings(
-        self, *, limit: int = 100, zone_id: str = DEFAULT_TIMEZONE
+        self,
+        *,
+        limit: int = 100,
+        zone_id: str = DEFAULT_TIMEZONE,
+        include_canceled: bool = False,
     ) -> list[MemberBooking]:
         """Fetch upcoming member reservations from Mis reservas."""
         data = await self._request_json(
@@ -993,18 +1288,41 @@ class PlanetFitnessClient:
                 numeric_id = item["id"]
             elif isinstance(item.get("calendarItemId"), int):
                 numeric_id = item["calendarItemId"]
+
+            raw_status = str(
+                item.get("customerStatus") or item.get("status") or "BOOKED"
+            )
+            booking_status = parse_booking_status(raw_status)
+            if not include_canceled and booking_status == BookingStatus.CANCELED:
+                continue
+
             studio = item.get("studio") if isinstance(item.get("studio"), dict) else {}
+            raw_benefit = item.get("benefitId") or (
+                item.get("benefit", {}).get("id")
+                if isinstance(item.get("benefit"), dict)
+                else None
+            )
+            raw_course = item.get("courseAppointmentId") or item.get("courseId")
+
             bookings.append(
                 MemberBooking(
                     booking_id=str(raw_uuid),
                     numeric_id=numeric_id,
-                    title=str(item.get("title") or item.get("name") or "Reserva").strip(),
+                    title=str(
+                        item.get("title") or item.get("name") or "Reserva"
+                    ).strip(),
                     item_type=item_type,
                     start=start,
                     end=end,
-                    studio_id=int(studio["id"]) if studio.get("id") is not None else None,
+                    studio_id=(
+                        int(studio["id"]) if studio.get("id") is not None else None
+                    ),
                     studio_name=str(studio["name"]) if studio.get("name") else None,
-                    status=str(item.get("status") or item.get("customerStatus") or "BOOKED"),
+                    benefit_id=int(raw_benefit) if raw_benefit is not None else None,
+                    course_id=int(raw_course) if raw_course is not None else None,
+                    resource_ids=_extract_resource_ids(item),
+                    status=raw_status,
+                    booking_status=booking_status,
                     cancelable=(
                         bool(item["cancelable"])
                         if isinstance(item.get("cancelable"), bool)
@@ -1017,28 +1335,118 @@ class PlanetFitnessClient:
     async def async_get_cancellation_rule(
         self, calendar_item_id: int, zone_id: str = DEFAULT_TIMEZONE
     ) -> CancellationRule:
-        """Check cancellation policy before cancelling a booking."""
-        data = await self._request_json(
-            "GET",
-            f"/nox/v1/calendar/{calendar_item_id}/cancelationruleinfo",
-            require_auth=True,
-            allow_404=True,
-        )
-        if not isinstance(data, dict):
-            return CancellationRule(can_cancel=True)
-        after_deadline = bool(data.get("afterLastPossibleCancelationDate"))
+        """Strictly inspect cancellation policy; never default unknown policy to allowed."""
+        try:
+            data = await self._request_json(
+                "GET",
+                f"/nox/v1/calendar/{calendar_item_id}/cancelationruleinfo",
+                require_auth=True,
+                allow_404=True,
+            )
+        except PlanetFitnessError:
+            return CancellationRule(
+                status=CancellationPolicyStatus.COMMUNICATION_ERROR,
+                can_cancel=False,
+            )
+
+        if not isinstance(data, dict) or not data:
+            return CancellationRule(
+                status=CancellationPolicyStatus.UNKNOWN_POLICY,
+                can_cancel=False,
+            )
+
         cancel_type = (
-            str(data["cancelationType"]) if data.get("cancelationType") else None
+            str(data["cancelationType"]).strip().upper()
+            if isinstance(data.get("cancelationType"), str)
+            and data["cancelationType"].strip()
+            else None
         )
-        can_cancel = not (
-            after_deadline and cancel_type == "CANCELATION_AFTER_LATEST_NOT_POSSIBLE"
+        after_deadline = data.get("afterLastPossibleCancelationDate")
+        last_possible = parse_magicline_datetime(
+            data.get("lastPossibleCancelationDate"), zone_id
         )
+
+        # Require explicit known policy fields; incomplete responses fail closed
+        if cancel_type is None and not isinstance(after_deadline, bool):
+            return CancellationRule(
+                status=CancellationPolicyStatus.UNKNOWN_POLICY,
+                can_cancel=False,
+                last_possible_cancelation=last_possible,
+            )
+
+        if cancel_type in (
+            "CANCELATION_NOT_POSSIBLE",
+            "NOT_CANCELABLE",
+            "CANCELATION_PROHIBITED",
+        ):
+            return CancellationRule(
+                status=CancellationPolicyStatus.FORBIDDEN,
+                can_cancel=False,
+                cancelation_type=cancel_type,
+                last_possible_cancelation=last_possible,
+            )
+
+        if after_deadline is True:
+            if cancel_type == "CANCELATION_AFTER_LATEST_NOT_POSSIBLE":
+                return CancellationRule(
+                    status=CancellationPolicyStatus.DEADLINE_EXPIRED,
+                    can_cancel=False,
+                    cancelation_type=cancel_type,
+                    last_possible_cancelation=last_possible,
+                )
+            # Late cancellation without explicit penalty-free clearance is blocked
+            return CancellationRule(
+                status=CancellationPolicyStatus.DEADLINE_EXPIRED,
+                can_cancel=False,
+                has_penalty=True,
+                cancelation_type=cancel_type,
+                last_possible_cancelation=last_possible,
+            )
+
+        # Check explicit penalty indicators
+        penalty_raw = (
+            data.get("penalty")
+            or data.get("cancelationFee")
+            or data.get("fee")
+            or data.get("noShowPenalty")
+        )
+        penalty_amount: Decimal | None = None
+        penalty_currency: str | None = None
+        has_penalty = False
+        if isinstance(penalty_raw, dict):
+            penalty_amount = parse_decimal_amount(penalty_raw.get("amount"))
+            penalty_currency = parse_currency(penalty_raw.get("currency"))
+            has_penalty = bool(
+                penalty_amount is not None and penalty_amount > Decimal(0)
+            )
+        elif isinstance(penalty_raw, bool):
+            has_penalty = penalty_raw
+        elif penalty_raw is not None:
+            parsed_p = parse_decimal_amount(penalty_raw)
+            if parsed_p is not None and parsed_p > Decimal(0):
+                has_penalty = True
+                penalty_amount = parsed_p
+
+        if cancel_type and "PENALTY" in cancel_type:
+            has_penalty = True
+
+        if has_penalty:
+            return CancellationRule(
+                status=CancellationPolicyStatus.ALLOWED_WITH_PENALTY,
+                can_cancel=True,
+                has_penalty=True,
+                penalty_amount=penalty_amount,
+                penalty_currency=penalty_currency,
+                cancelation_type=cancel_type,
+                last_possible_cancelation=last_possible,
+            )
+
         return CancellationRule(
-            can_cancel=can_cancel,
+            status=CancellationPolicyStatus.ALLOWED,
+            can_cancel=True,
+            has_penalty=False,
             cancelation_type=cancel_type,
-            last_possible_cancelation=parse_magicline_datetime(
-                data.get("lastPossibleCancelationDate"), zone_id
-            ),
+            last_possible_cancelation=last_possible,
         )
 
     async def async_book_single_appointment(
@@ -1124,10 +1532,12 @@ class PlanetFitnessClient:
         )
         if not isinstance(data, list):
             return AttendanceSummary(
+                visits_this_week=0,
                 visits_30_days=0,
                 visits_year=0,
                 current_week_streak=0,
                 last_visit_date=None,
+                days_since_last_visit=None,
                 checked_at=datetime.now(UTC),
             )
 
@@ -1135,19 +1545,20 @@ class PlanetFitnessClient:
         for row in data:
             if not isinstance(row, dict):
                 continue
-            d = (
-                parse_magicline_date(row.get("date"))
-                or parse_magicline_date(row.get("checkinTime"))
+            d = parse_magicline_date(row.get("date")) or parse_magicline_date(
+                row.get("checkinTime")
             )
             if d:
                 visit_dates.append(d)
 
+        this_iso_week = today.isocalendar()[:2]
         cutoff_30 = today - timedelta(days=30)
+        visits_week = sum(1 for d in visit_dates if d.isocalendar()[:2] == this_iso_week)
         visits_30 = sum(1 for d in visit_dates if d >= cutoff_30)
         visits_year = sum(1 for d in visit_dates if d.year == today.year)
         last_visit = max(visit_dates) if visit_dates else None
+        days_since = (today - last_visit).days if last_visit is not None else None
 
-        # Weekly streak: consecutive ISO weeks with >=1 visit ending this or last week
         visited_weeks = {d.isocalendar()[:2] for d in visit_dates}
         streak = 0
         cursor_day = today
@@ -1158,9 +1569,11 @@ class PlanetFitnessClient:
             cursor_day -= timedelta(days=7)
 
         return AttendanceSummary(
+            visits_this_week=visits_week,
             visits_30_days=visits_30,
             visits_year=visits_year,
             current_week_streak=streak,
             last_visit_date=last_visit,
+            days_since_last_visit=days_since,
             checked_at=datetime.now(UTC),
         )

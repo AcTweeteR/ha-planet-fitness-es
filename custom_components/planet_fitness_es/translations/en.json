@@ -30,6 +30,14 @@
           "benefit_ids": "Monitored services"
         }
       },
+      "reconfigure": {
+        "title": "Reconfigure Planet Fitness España",
+        "description": "Upgrade between public and member mode, switch club, or update monitored PF Cuts services without losing your existing configuration.",
+        "data": {
+          "auth_mode": "Connection mode",
+          "change_club": "Select a different club"
+        }
+      },
       "reauth_confirm": {
         "title": "Reauthenticate Planet Fitness España",
         "description": "Your session or credentials expired. Sign in again to restore access to miembro.planetfitness.es.",
@@ -49,7 +57,7 @@
     },
     "abort": {
       "already_configured": "This club or member account is already configured.",
-      "cannot_connect": "Unable to load clubs from miembro.planetfitness.es.",
+      "cannot_connect": "Unable to load data from miembro.planetfitness.es.",
       "reauth_successful": "Reauthentication succeeded.",
       "reconfigure_successful": "Configuration updated.",
       "wrong_account": "The configuration does not match the original account or club."
@@ -59,13 +67,17 @@
     "step": {
       "init": {
         "title": "Planet Fitness España options",
-        "description": "Adjust polling intervals, PF Cuts lookahead horizon, and optional member capabilities.",
+        "description": "Adjust polling intervals, PF Cuts lookahead horizon, smart alert rules, and optional member capabilities.",
         "data": {
           "cuts_scan_interval": "PF Cuts polling interval",
           "horizon_days": "PF Cuts search horizon (days)",
           "cuts_weekdays": "PF Cuts preferred weekdays",
           "cuts_time_from": "PF Cuts earliest time (HH:MM)",
           "cuts_time_to": "PF Cuts latest time (HH:MM)",
+          "alert_mode": "PF Cuts alert mode",
+          "alert_cooldown_minutes": "Alert cooldown (minutes, 0 = disabled)",
+          "alert_max_days": "Alert window for 'Next days' mode (days)",
+          "alert_group_slots": "Group simultaneous new slots into one event",
           "club_scan_interval": "Club & occupancy polling interval",
           "courses_scan_interval": "Classes polling interval",
           "bookings_scan_interval": "My bookings polling interval",
@@ -76,6 +88,34 @@
     },
     "error": {
       "invalid_time_range": "Enter valid HH:MM times where start time is not later than end time."
+    }
+  },
+  "selector": {
+    "auth_mode": {
+      "options": {
+        "public": "Public club (no credentials)",
+        "member": "Member account (miembro.planetfitness.es)"
+      }
+    },
+    "weekdays": {
+      "options": {
+        "mon": "Monday",
+        "tue": "Tuesday",
+        "wed": "Wednesday",
+        "thu": "Thursday",
+        "fri": "Friday",
+        "sat": "Saturday",
+        "sun": "Sunday"
+      }
+    },
+    "alert_mode": {
+      "options": {
+        "preferred": "Only slots matching weekday & time preferences",
+        "any": "Any new slot in horizon",
+        "before_next_booking": "Only slots earlier than my next booking",
+        "next_days": "Only slots within the next configured days",
+        "best_only": "Only the earliest compatible new slot"
+      }
     }
   },
   "entity": {
@@ -90,6 +130,9 @@
     "calendar": {
       "club_classes": {
         "name": "Club classes"
+      },
+      "cuts_slots": {
+        "name": "PF Cuts available slots"
       },
       "member_bookings": {
         "name": "My bookings"
@@ -124,6 +167,8 @@
           "low": "Low",
           "normal": "Normal",
           "high": "High",
+          "very_high": "Very high",
+          "closed": "Closed",
           "not_published": "Not published by club"
         }
       },
@@ -136,6 +181,9 @@
       "club_next_hours_change": {
         "name": "Next opening or closing"
       },
+      "membership_plan": {
+        "name": "Membership plan"
+      },
       "club_next_class": {
         "name": "Next class"
       },
@@ -144,6 +192,9 @@
       },
       "member_bookings_count": {
         "name": "Upcoming bookings"
+      },
+      "attendance_visits_week": {
+        "name": "Visits (this week)"
       },
       "attendance_visits_30d": {
         "name": "Visits (last 30 days)"
@@ -156,6 +207,9 @@
       },
       "attendance_last_visit": {
         "name": "Last visit"
+      },
+      "attendance_days_since_visit": {
+        "name": "Days since last visit"
       }
     }
   }

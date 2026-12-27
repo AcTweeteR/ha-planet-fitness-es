@@ -1,11 +1,13 @@
-"""Typed data models and parsers for Planet Fitness España."""
+"""Typed data models, strict pricing/booking enums, and parsers for Planet Fitness España."""
 
 from __future__ import annotations
 
 import hashlib
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time
+from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -20,6 +22,8 @@ from .const import (
 )
 
 _ZONED_DT_RE = re.compile(r"^(.+?)(?:\[([^\]]+)\])?$")
+_HHMM_RE = re.compile(r"^(\d{2}):(\d{2})(?::\d{2})?$")
+_CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
 
 
 class SlotAvailabilityStatus(StrEnum):
@@ -38,7 +42,104 @@ class OccupancyLevel(StrEnum):
     LOW = "low"
     NORMAL = "normal"
     HIGH = "high"
+    VERY_HIGH = "very_high"
+    CLOSED = "closed"
     NOT_PUBLISHED = "not_published"
+
+
+class CostClassification(StrEnum):
+    """Explicit pricing classification preventing unknown prices from becoming zero."""
+
+    FREE = "free"
+    INCLUDED_IN_MEMBERSHIP = "included_in_membership"
+    PAID = "paid"
+    UNKNOWN = "unknown"
+
+
+class BookingStatus(StrEnum):
+    """Normalized reservation state from the provider."""
+
+    BOOKED = "booked"
+    WAITING_LIST = "waiting_list"
+    PENDING = "pending"
+    CANCELED = "canceled"
+    UNKNOWN = "unknown"
+
+
+class BookingOutcome(StrEnum):
+    """Explicit outcome returned by booking and cancellation operations."""
+
+    ALREADY_EXISTS = "already_exists"
+    CONFIRMED = "confirmed"
+    WAITING_LIST = "waiting_list"
+    PENDING = "pending"
+    REJECTED = "rejected"
+    CANCELED = "canceled"
+    UNKNOWN_RESULT = "unknown_result"
+
+
+class CancellationPolicyStatus(StrEnum):
+    """Strict classification of cancellation policy responses."""
+
+    ALLOWED = "allowed"
+    ALLOWED_WITH_PENALTY = "allowed_with_penalty"
+    FORBIDDEN = "forbidden"
+    DEADLINE_EXPIRED = "deadline_expired"
+    UNKNOWN_POLICY = "unknown_policy"
+    COMMUNICATION_ERROR = "communication_error"
+
+
+def normalize_text(value: str | None) -> str:
+    """Normalize Unicode accents, case, and whitespace for reliable comparisons."""
+    if not value:
+        return ""
+    decomposed = unicodedata.normalize("NFKD", value)
+    without_marks = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return " ".join(without_marks.casefold().split())
+
+
+def is_pf_cuts_service(name: str | None, category_key: str | None = None) -> bool:
+    """Identify PF Cuts services regardless of case, spacing, or minor variations."""
+    norm_cat = normalize_text(category_key)
+    if norm_cat and ("pf cuts" in norm_cat or "pfcuts" in norm_cat):
+        return True
+    norm_name = normalize_text(name)
+    compact = norm_name.replace("-", " ").replace("_", " ")
+    return "pf cuts" in compact or "pfcuts" in compact or "peluqueria" in compact
+
+
+def parse_decimal_amount(raw: object) -> Decimal | None:
+    """Parse a finite non-negative monetary amount as Decimal (2 decimal places)."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        dec = Decimal(str(raw).strip())
+    except (InvalidOperation, ValueError):
+        return None
+    if not dec.is_finite() or dec < Decimal(0):
+        return None
+    return dec.quantize(Decimal("0.01"))
+
+
+def parse_currency(raw: object) -> str | None:
+    """Validate a 3-letter ISO currency code."""
+    if not isinstance(raw, str):
+        return None
+    code = raw.strip().upper()
+    return code if _CURRENCY_RE.fullmatch(code) else None
+
+
+def parse_hhmm_strict(raw: str) -> time | None:
+    """Strictly parse HH:MM (or HH:MM:SS) in 00:00..23:59."""
+    if not isinstance(raw, str):
+        return None
+    match = _HHMM_RE.fullmatch(raw.strip())
+    if not match:
+        return None
+    hour, minute = int(match.group(1)), int(match.group(2))
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    return time(hour, minute)
 
 
 def parse_zone(zone_id: str | None) -> ZoneInfo:
@@ -86,6 +187,22 @@ def parse_magicline_date(raw: str | None) -> date | None:
     return dt.date() if dt else None
 
 
+def parse_booking_status(raw: str | None) -> BookingStatus:
+    """Normalize Magicline booking status strings."""
+    if not raw or not isinstance(raw, str):
+        return BookingStatus.UNKNOWN
+    upper = raw.strip().upper()
+    if upper in ("BOOKED", "CONFIRMED", "CHECKED_IN", "ATTENDED", "ACTIVE"):
+        return BookingStatus.BOOKED
+    if upper in ("WAITING_LIST", "WAITLIST", "ON_WAITING_LIST"):
+        return BookingStatus.WAITING_LIST
+    if upper in ("PENDING", "REQUESTED", "RESERVED_PENDING"):
+        return BookingStatus.PENDING
+    if upper in ("CANCELED", "CANCELLED", "DECLINED", "REJECTED", "NO_SHOW_CANCELED"):
+        return BookingStatus.CANCELED
+    return BookingStatus.UNKNOWN
+
+
 def build_portal_url(path: str) -> str:
     """Build and validate an official miembro.planetfitness.es deep link (no secrets)."""
     if not path or "://" in path or path.startswith("//") or ".." in path:
@@ -103,6 +220,30 @@ def build_portal_url(path: str) -> str:
 def opaque_hash(value: str) -> str:
     """Return a stable opaque 16-char hex digest independent of raw PII."""
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
+
+
+@dataclass(frozen=True)
+class PricingInfo:
+    """Validated pricing information from the provider."""
+
+    classification: CostClassification = CostClassification.UNKNOWN
+    amount: Decimal | None = None
+    currency: str | None = None
+
+    @property
+    def is_known(self) -> bool:
+        return (
+            self.classification != CostClassification.UNKNOWN
+            and self.amount is not None
+            and self.currency is not None
+        )
+
+    def as_dict(self) -> dict[str, str | None]:
+        return {
+            "classification": self.classification.value,
+            "amount": f"{self.amount:.2f}" if self.amount is not None else None,
+            "currency": self.currency,
+        }
 
 
 @dataclass(frozen=True)
@@ -205,12 +346,16 @@ class SlotFilter:
             or self.time_to != DEFAULT_CUTS_TIME_TO
         )
 
+    @property
+    def signature(self) -> str:
+        return f"{','.join(sorted(self.weekdays))}|{self.time_from}|{self.time_to}"
+
     def matches(self, slot: AppointmentSlot) -> bool:
         day_code = ALL_WEEKDAYS[slot.start.weekday()]
         if day_code not in self.weekdays:
             return False
-        t_from = _parse_hhmm(self.time_from, time(0, 0))
-        t_to = _parse_hhmm(self.time_to, time(23, 59))
+        t_from = parse_hhmm_strict(self.time_from) or time(0, 0)
+        t_to = parse_hhmm_strict(self.time_to) or time(23, 59)
         slot_t = slot.start.time().replace(second=0, microsecond=0)
         return t_from <= slot_t <= t_to
 
@@ -221,17 +366,6 @@ class SlotFilter:
             "time_from": self.time_from,
             "time_to": self.time_to,
         }
-
-
-def _parse_hhmm(raw: str, fallback: time) -> time:
-    parts = raw.strip().split(":")
-    if len(parts) < 2:
-        return fallback
-    try:
-        hour, minute = int(parts[0]), int(parts[1])
-        return time(hour, minute)
-    except ValueError:
-        return fallback
 
 
 @dataclass(frozen=True)
@@ -247,9 +381,9 @@ class BenefitAvailability:
     next_available_slot: AppointmentSlot | None
     horizon_days: int
     booking_url: str
+    category_key: str | None = None
     usable: bool | None = None
-    cost_amount: float | None = None
-    cost_currency: str | None = None
+    pricing: PricingInfo = field(default_factory=PricingInfo)
     checked_at: datetime | None = None
     total_unfiltered_slots: int | None = None
     active_filter: dict[str, object] | None = None
@@ -257,6 +391,14 @@ class BenefitAvailability:
     @property
     def available(self) -> bool:
         return self.status == SlotAvailabilityStatus.AVAILABLE and bool(self.slots)
+
+    @property
+    def cost_amount(self) -> float | None:
+        return float(self.pricing.amount) if self.pricing.amount is not None else None
+
+    @property
+    def cost_currency(self) -> str | None:
+        return self.pricing.currency
 
 
 @dataclass(frozen=True)
@@ -286,12 +428,22 @@ class ClubOccupancy:
 
 
 @dataclass(frozen=True)
+class MembershipSummary:
+    """Non-sensitive membership metadata (no banking, IBAN, or personal address)."""
+
+    plan_name: str | None = None
+    renewal_date: date | None = None
+    active: bool | None = None
+
+
+@dataclass(frozen=True)
 class ClubSnapshot:
-    """Combined club details, schedule, and occupancy data."""
+    """Combined club details, schedule, occupancy, and optional membership metadata."""
 
     detail: StudioDetail
     occupancy: ClubOccupancy
     checked_at: datetime
+    membership: MembershipSummary | None = None
 
 
 @dataclass(frozen=True)
@@ -311,6 +463,7 @@ class CourseSession:
     waiting_list_active: bool = False
     canceled: bool = False
     bookable: bool = True
+    pricing: PricingInfo = field(default_factory=PricingInfo)
 
 
 @dataclass(frozen=True)
@@ -325,15 +478,23 @@ class MemberBooking:
     end: datetime
     studio_id: int | None = None
     studio_name: str | None = None
+    benefit_id: int | None = None
+    course_id: int | None = None
+    resource_ids: tuple[int, ...] = ()
     status: str = "BOOKED"
+    booking_status: BookingStatus = BookingStatus.BOOKED
     cancelable: bool | None = None
 
 
 @dataclass(frozen=True)
 class CancellationRule:
-    """Result of GET /nox/v1/calendar/{id}/cancelationruleinfo."""
+    """Strict result of GET /nox/v1/calendar/{id}/cancelationruleinfo."""
 
+    status: CancellationPolicyStatus
     can_cancel: bool
+    has_penalty: bool = False
+    penalty_amount: Decimal | None = None
+    penalty_currency: str | None = None
     cancelation_type: str | None = None
     last_possible_cancelation: datetime | None = None
 
@@ -342,8 +503,10 @@ class CancellationRule:
 class AttendanceSummary:
     """Privacy-preserving attendance statistics derived from check-in history."""
 
+    visits_this_week: int
     visits_30_days: int
     visits_year: int
     current_week_streak: int
     last_visit_date: date | None
+    days_since_last_visit: int | None
     checked_at: datetime
