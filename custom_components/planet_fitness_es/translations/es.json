@@ -63,6 +63,9 @@
         "data": {
           "cuts_scan_interval": "Intervalo de consulta de PF Cuts",
           "horizon_days": "Horizonte de búsqueda de PF Cuts (días)",
+          "cuts_weekdays": "Días preferidos para PF Cuts y avisos",
+          "cuts_time_from": "Hora mínima PF Cuts (HH:MM)",
+          "cuts_time_to": "Hora máxima PF Cuts (HH:MM)",
           "club_scan_interval": "Intervalo de club y aforo",
           "courses_scan_interval": "Intervalo de clases",
           "bookings_scan_interval": "Intervalo de Mis reservas",
@@ -70,6 +73,9 @@
           "enable_attendance": "Activar historial de asistencia (datos sensibles)"
         }
       }
+    },
+    "error": {
+      "invalid_time_range": "Introduce horas válidas en formato HH:MM con la hora inicial menor o igual que la final."
     }
   },
   "entity": {

@@ -218,13 +218,34 @@ async def test_reauth_reconfigure_and_options_flow(hass: HomeAssistant) -> None:
         assert rc_done["reason"] == "reconfigure_successful"
         assert entry.data[CONF_BENEFIT_IDS] == [DEMO_BENEFIT_WOMEN_ID]
 
-        # Options flow updates intervals and opt-in switches
+        # Options flow rejects invalid time range then updates intervals, filters, and opt-in switches
         opt = await hass.config_entries.options.async_init(entry.entry_id)
+        opt_bad = await hass.config_entries.options.async_configure(
+            opt["flow_id"],
+            {
+                CONF_CUTS_SCAN_INTERVAL: 15,
+                CONF_HORIZON_DAYS: 21,
+                "cuts_weekdays": ["mon"],
+                "cuts_time_from": "22:00",
+                "cuts_time_to": "08:00",
+                CONF_CLUB_SCAN_INTERVAL: 20,
+                CONF_COURSES_SCAN_INTERVAL: 90,
+                "bookings_scan_interval": 10,
+                CONF_ALLOW_BOOKING_WRITES: False,
+                CONF_ENABLE_ATTENDANCE: False,
+            },
+        )
+        assert opt_bad["type"] is FlowResultType.FORM
+        assert opt_bad["errors"]["base"] == "invalid_time_range"
+
         opt_done = await hass.config_entries.options.async_configure(
             opt["flow_id"],
             {
                 CONF_CUTS_SCAN_INTERVAL: 15,
                 CONF_HORIZON_DAYS: 21,
+                "cuts_weekdays": ["mon", "tue", "wed", "thu", "fri"],
+                "cuts_time_from": "17:00",
+                "cuts_time_to": "21:00",
                 CONF_CLUB_SCAN_INTERVAL: 20,
                 CONF_COURSES_SCAN_INTERVAL: 90,
                 "bookings_scan_interval": 10,
@@ -234,4 +255,5 @@ async def test_reauth_reconfigure_and_options_flow(hass: HomeAssistant) -> None:
         )
         assert opt_done["type"] is FlowResultType.CREATE_ENTRY
         assert entry.options[CONF_HORIZON_DAYS] == 21
+        assert entry.options["cuts_weekdays"] == ["mon", "tue", "wed", "thu", "fri"]
         assert entry.options[CONF_ALLOW_BOOKING_WRITES] is True

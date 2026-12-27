@@ -126,8 +126,10 @@ def build_club_hours(
             end_min = _MINUTES_PER_DAY
         elif end_min <= start_min:
             end_min += _MINUTES_PER_DAY
-        for weekday in _iter_days(start_day, end_day):
-            spans.append(TimeSpan(weekday=weekday, start=start_min, end=end_min))
+        spans.extend(
+            TimeSpan(weekday=weekday, start=start_min, end=end_min)
+            for weekday in _iter_days(start_day, end_day)
+        )
     return ClubHours(spans=tuple(spans), closing_periods=tuple(closing_periods))
 
 
@@ -173,9 +175,11 @@ def _expand(
         day = first_day + timedelta(days=offset)
         if any(p.start_date <= day <= p.end_date for p in closing_periods):
             continue
-        for span in spans:
-            if span.weekday == day.weekday():
-                out.append((_at(day, span.start, tz), _at(day, span.end, tz)))
+        out.extend(
+            (_at(day, span.start, tz), _at(day, span.end, tz))
+            for span in spans
+            if span.weekday == day.weekday()
+        )
     return out
 
 

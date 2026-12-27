@@ -9,7 +9,7 @@ testpaths = ["tests"]
 target-version = "py314"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "RUF", "S", "FURB"]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "ASYNC", "S", "C4", "PIE", "PERF", "FURB"]
 ignore = ["E501", "S101", "S105", "S106", "S311"]
 
 [tool.ruff.lint.isort]

@@ -19,6 +19,9 @@ from homeassistant.helpers import config_validation as cv
 
 from .api import PlanetFitnessError
 from .const import (
+    ALL_WEEKDAYS,
+    DEFAULT_CUTS_TIME_FROM,
+    DEFAULT_CUTS_TIME_TO,
     DEFAULT_HORIZON_DAYS,
     DOMAIN,
     MAX_HORIZON_DAYS,
@@ -29,8 +32,12 @@ from .const import (
     SERVICE_CHECK_AVAILABILITY,
     SERVICE_LIST_BOOKINGS,
 )
-from .coordinator import PlanetFitnessConfigEntry, PlanetFitnessRuntimeData
-from .models import parse_magicline_datetime
+from .coordinator import (
+    PlanetFitnessConfigEntry,
+    PlanetFitnessRuntimeData,
+    _apply_slot_filter,
+)
+from .models import SlotFilter, parse_magicline_datetime
 
 _LOGGER = logging.getLogger(__name__)
 _WRITE_LOCKS: dict[str, asyncio.Lock] = {}
@@ -43,6 +50,9 @@ CHECK_AVAILABILITY_SCHEMA = vol.Schema(
             vol.Coerce(int), vol.Range(min=MIN_HORIZON_DAYS, max=MAX_HORIZON_DAYS)
         ),
         vol.Optional("start_date"): cv.string,
+        vol.Optional("weekdays"): vol.All(cv.ensure_list, [vol.In(ALL_WEEKDAYS)]),
+        vol.Optional("time_from"): cv.string,
+        vol.Optional("time_to"): cv.string,
     }
 )
 
@@ -163,10 +173,15 @@ async def async_register_services(hass: HomeAssistant) -> None:
         studio_detail = (
             runtime.club.data.detail if runtime.club.data else None
         )
+        req_filter = SlotFilter(
+            weekdays=tuple(call.data.get("weekdays") or ALL_WEEKDAYS),
+            time_from=str(call.data.get("time_from") or DEFAULT_CUTS_TIME_FROM),
+            time_to=str(call.data.get("time_to") or DEFAULT_CUTS_TIME_TO),
+        )
         services_out: list[dict[str, Any]] = []
         for bid in benefit_ids:
             try:
-                avail = await runtime.client.async_get_benefit_availability(
+                raw_avail = await runtime.client.async_get_benefit_availability(
                     runtime.studio_id,
                     bid,
                     horizon_days=horizon_days,
@@ -175,6 +190,7 @@ async def async_register_services(hass: HomeAssistant) -> None:
                 )
             except PlanetFitnessError as err:
                 raise HomeAssistantError(f"Error checking availability: {err}") from err
+            avail = _apply_slot_filter(raw_avail, req_filter)
             services_out.append(
                 {
                     "benefit_id": avail.benefit_id,
@@ -182,6 +198,8 @@ async def async_register_services(hass: HomeAssistant) -> None:
                     "status": avail.status.value,
                     "available": avail.available,
                     "slots_count": len(avail.slots),
+                    "total_unfiltered_slots": avail.total_unfiltered_slots,
+                    "active_filter": avail.active_filter,
                     "booking_portal_link": avail.booking_url,
                     "cost_amount": avail.cost_amount,
                     "cost_currency": avail.cost_currency,

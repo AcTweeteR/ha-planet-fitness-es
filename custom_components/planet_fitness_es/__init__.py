@@ -12,11 +12,17 @@ from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from .api import PlanetFitnessClient
 from .const import (
+    ALL_WEEKDAYS,
+    CONF_CUTS_TIME_FROM,
+    CONF_CUTS_TIME_TO,
+    CONF_CUTS_WEEKDAYS,
     CONF_EMAIL,
     CONF_PASSWORD,
     CONF_STUDIO_ID,
     CONF_STUDIO_NAME,
     CONFIG_VERSION,
+    DEFAULT_CUTS_TIME_FROM,
+    DEFAULT_CUTS_TIME_TO,
     DOMAIN,
 )
 from .coordinator import (
@@ -52,6 +58,15 @@ async def async_migrate_entry(
             CONFIG_VERSION,
         )
         return False
+    if entry.version < 2:
+        new_options = dict(entry.options)
+        new_options.setdefault(CONF_CUTS_WEEKDAYS, list(ALL_WEEKDAYS))
+        new_options.setdefault(CONF_CUTS_TIME_FROM, DEFAULT_CUTS_TIME_FROM)
+        new_options.setdefault(CONF_CUTS_TIME_TO, DEFAULT_CUTS_TIME_TO)
+        hass.config_entries.async_update_entry(
+            entry, options=new_options, version=2
+        )
+        _LOGGER.info("Migrated Planet Fitness España config entry to v2")
     return True
 
 

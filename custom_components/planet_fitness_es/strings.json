@@ -63,6 +63,9 @@
         "data": {
           "cuts_scan_interval": "PF Cuts polling interval",
           "horizon_days": "PF Cuts search horizon (days)",
+          "cuts_weekdays": "PF Cuts preferred weekdays",
+          "cuts_time_from": "PF Cuts earliest time (HH:MM)",
+          "cuts_time_to": "PF Cuts latest time (HH:MM)",
           "club_scan_interval": "Club & occupancy polling interval",
           "courses_scan_interval": "Classes polling interval",
           "bookings_scan_interval": "My bookings polling interval",
@@ -70,6 +73,9 @@
           "enable_attendance": "Enable attendance history polling (privacy-sensitive)"
         }
       }
+    },
+    "error": {
+      "invalid_time_range": "Enter valid HH:MM times where start time is not later than end time."
     }
   },
   "entity": {

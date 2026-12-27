@@ -30,6 +30,7 @@ from .models import (
     SlotAvailabilityStatus,
     parse_zone,
 )
+from .trend import find_quietest_hour
 
 
 async def async_setup_entry(
@@ -144,6 +145,12 @@ class CutsNextSlotSensor(_CutsBenefitSensor):
             "benefit_id": avail.benefit_id,
             "status": avail.status.value,
             "slots_in_window": len(avail.slots),
+            "total_unfiltered_slots": (
+                avail.total_unfiltered_slots
+                if avail.total_unfiltered_slots is not None
+                else len(avail.slots)
+            ),
+            "active_filter": avail.active_filter,
             "horizon_days": avail.horizon_days,
             "duration_minutes": avail.duration_minutes,
             "booking_portal_link": avail.booking_url,
@@ -261,9 +268,26 @@ class ClubOccupancyPercentSensor(PlanetFitnessEntity, SensorEntity):
         if not snap:
             return {}
         occ = snap.occupancy
+        tz = parse_zone(snap.detail.zone_id)
+        now_local = datetime.now(tz)
+        today_name = now_local.strftime("%A").upper()
+        quietest = find_quietest_hour(
+            occ.historic_weekday_hourly.get(today_name, ()),
+            after_hour=now_local.hour,
+        )
+        trend = self.coordinator.occupancy_trend
         return {
             "revealed": occ.revealed,
             "level": occ.level.value,
+            "trend": trend.direction.value if trend and trend.established else None,
+            "trend_gradient_per_hour": (
+                trend.gradient_per_hour if trend and trend.established else None
+            ),
+            "quietest_hour_remaining_today": (
+                {"hour": quietest.hour, "percentage": quietest.percentage}
+                if quietest
+                else None
+            ),
             "today_hourly": [
                 {
                     "hour": h.hour,

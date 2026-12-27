@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Final
 
 DOMAIN: Final = "planet_fitness_es"
-CONFIG_VERSION: Final = 1
+CONFIG_VERSION: Final = 2
 
 PORTAL_BASE_URL: Final = "https://miembro.planetfitness.es"
 PORTAL_ALLOWED_HOST: Final = "miembro.planetfitness.es"
@@ -37,8 +37,23 @@ CONF_CLUB_SCAN_INTERVAL: Final = "club_scan_interval"
 CONF_COURSES_SCAN_INTERVAL: Final = "courses_scan_interval"
 CONF_BOOKINGS_SCAN_INTERVAL: Final = "bookings_scan_interval"
 CONF_HORIZON_DAYS: Final = "horizon_days"
+CONF_CUTS_WEEKDAYS: Final = "cuts_weekdays"
+CONF_CUTS_TIME_FROM: Final = "cuts_time_from"
+CONF_CUTS_TIME_TO: Final = "cuts_time_to"
 CONF_ALLOW_BOOKING_WRITES: Final = "allow_booking_writes"
 CONF_ENABLE_ATTENDANCE: Final = "enable_attendance"
+
+ALL_WEEKDAYS: Final[tuple[str, ...]] = (
+    "mon",
+    "tue",
+    "wed",
+    "thu",
+    "fri",
+    "sat",
+    "sun",
+)
+DEFAULT_CUTS_TIME_FROM: Final = "00:00"
+DEFAULT_CUTS_TIME_TO: Final = "23:59"
 
 # Defaults and bounds (minutes / days)
 DEFAULT_CUTS_SCAN_INTERVAL: Final = 10

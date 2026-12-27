@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import logging
 import random
 from datetime import UTC, date, datetime, timedelta
@@ -589,10 +590,8 @@ class PlanetFitnessClient:
                     usable = booking_info["usable"]
                 money = booking_info.get("money")
                 if isinstance(money, dict) and money.get("amount") is not None:
-                    try:
+                    with contextlib.suppress(TypeError, ValueError):
                         cost_amount = float(money["amount"])
-                    except (TypeError, ValueError):
-                        pass
                     if money.get("currency"):
                         cost_currency = str(money["currency"])
             if payload.get("upcomingAppointmentDateTime"):
@@ -689,11 +688,12 @@ class PlanetFitnessClient:
             if isinstance(studio_obj, dict) and studio_obj.get("id") is not None:
                 slot_studio_id = int(studio_obj["id"])
 
-            resource_ids: list[int] = []
+            resource_ids: list[int] = [
+                int(loc["id"])
+                for loc in entry.get("locations") or []
+                if isinstance(loc, dict) and loc.get("id") is not None
+            ]
             labels: list[str] = []
-            for loc in entry.get("locations") or []:
-                if isinstance(loc, dict) and loc.get("id") is not None:
-                    resource_ids.append(int(loc["id"]))
             for emp in entry.get("employees") or []:
                 if isinstance(emp, dict):
                     if emp.get("id") is not None:

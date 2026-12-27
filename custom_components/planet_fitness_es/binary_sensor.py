@@ -31,8 +31,10 @@ async def async_setup_entry(
     benefit_ids = sorted((runtime.cuts.data or {}).keys()) or list(
         runtime.cuts.benefit_ids
     )
-    for benefit_id in benefit_ids:
-        entities.append(CutsAvailableBinarySensor(runtime.cuts, entry, benefit_id))
+    entities.extend(
+        CutsAvailableBinarySensor(runtime.cuts, entry, benefit_id)
+        for benefit_id in benefit_ids
+    )
 
     async_add_entities(entities)
 

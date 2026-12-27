@@ -15,11 +15,11 @@ Integración comunitaria para **Home Assistant** que conecta con el portal ofici
 
 | Función | Modo público (sin cuenta) | Modo socio (`miembro.planetfitness.es`) | Detalles |
 | --- | --- | --- | --- |
-| **PF Cuts** (huecos y estado) | Sí | Sí (incluye verificación de membresía) | Próximo hueco, nº de huecos en horizonte (hasta 28 días en bloques de ≤7), estado explícito y enlace oficial al portal. |
-| **Avisos de nuevos huecos** | Sí | Sí | Evento `planet_fitness_es_slot_available` deduplicado y persistido entre reinicios y cortes de red. |
+| **PF Cuts** (huecos y estado) | Sí | Sí (incluye verificación de membresía) | Próximo hueco, nº de huecos en horizonte (hasta 28 días en bloques de ≤7), filtros por días y franja horaria, estado explícito y enlace oficial al portal. |
+| **Avisos de nuevos huecos** | Sí | Sí | Evento `planet_fitness_es_slot_available` filtrado, deduplicado y persistido entre reinicios y cortes de red. |
 | **Horarios de apertura** | Sí | Sí | Sensor binario `Club abierto`, horario de hoy y próximo cambio (CET/CEST). |
 | **Clases colectivas** | Sí | Sí | Calendario `Clases del club` y sensor de próxima clase con plazas. |
-| **Aforo actual / histórico** | Si el club lo publica | Si el club lo publica | Verifica `utilization/reveal`; separa `%` actual de perfil histórico y nunca inventa personas. |
+| **Aforo actual / histórico** | Si el club lo publica | Si el club lo publica | Verifica `utilization/reveal`; separa `%` actual de perfil histórico, tendencia móvil y hora más tranquila, sin inventar personas. |
 | **Mis reservas** | No | Sí | Calendario `Mis reservas` separado de clases y citas disponibles + acción `list_bookings`. |
 | **Reservar / Cancelar** | No | Opcional (desactivado por defecto) | Opt-in explícito, validación previa, confirmación de club/servicio/horario/coste y verificación en `Mis reservas`. |
 | **Historial de asistencia** | No | Opcional (deshabilitado por defecto) | Visitas 30 días, anuales, racha semanal y última fecha. |
