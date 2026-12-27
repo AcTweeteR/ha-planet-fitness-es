@@ -30,6 +30,7 @@ from .const import (
     MAX_READ_RETRIES,
     PORTAL_ALLOWED_HOST,
     PORTAL_BASE_URL,
+    PORTAL_USER_AGENT,
     PROVIDER_MAX_RANGE_DAYS,
     REQUEST_TIMEOUT_SECONDS,
     SESSION_TTL_HOURS,
@@ -141,6 +142,7 @@ class PlanetFitnessClient:
         headers = {
             "Accept": "application/json",
             "Accept-Language": DEFAULT_LANGUAGE,
+            "User-Agent": PORTAL_USER_AGENT,
             "X-Nox-Client-Type": CLIENT_TYPE_HEADER,
             "X-Nox-Web-Context": "",
         }
@@ -289,6 +291,7 @@ class PlanetFitnessClient:
                 if include_tenant_headers
                 else {
                     "Accept": "application/json",
+                    "User-Agent": PORTAL_USER_AGENT,
                     "X-Nox-Client-Type": CLIENT_TYPE_HEADER,
                 }
             )
