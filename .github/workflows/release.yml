@@ -1,0 +1,52 @@
+name: Publish stable release
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Exact manifest version (X.Y.Z)"
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: stable-release
+  cancel-in-progress: false
+jobs:
+  validate:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/validate.yml
+  publish:
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.14"
+      - run: python scripts/check.py --release "$VERSION"
+      - name: Publish notes and tag from the validated revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/tags?per_page=100" --jq '.[].name')
+          if grep -Fxq "$VERSION" <<< "$tags"; then echo "Tag already exists"; exit 1; fi
+          previous=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name')
+          python - "$VERSION" "$previous" <<'PY'
+          import sys
+          def key(v):
+              return tuple(map(int, v.removeprefix("v").split(".")))
+          if any(key(sys.argv[1]) <= key(old) for old in sys.argv[2].splitlines()):
+              sys.exit("Version must increase")
+          PY
+          gh release create "$VERSION" --target "$GITHUB_SHA" --latest --title "Planet Fitness España $VERSION" --notes-file "releases/$VERSION.md"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" = "$VERSION"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$VERSION" --jq .sha)" = "$GITHUB_SHA"

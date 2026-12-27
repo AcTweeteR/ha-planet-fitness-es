@@ -1,0 +1,25 @@
+name: Error reproducible
+description: Fallo de la integración o de sus actualizaciones
+title: "[Error] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: "Esta incidencia será pública. No adjuntes capturas de la cuenta, QR, registros completos, credenciales, identificadores ni información de otros socios."
+  - type: input
+    id: versions
+    attributes:
+      label: Versiones de Core, integración y método de instalación
+      placeholder: "Core 2026.12.0, integración X.Y.Z, Marketplace por enlace"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Pasos, resultado esperado y resultado observado
+    validations:
+      required: true
+  - type: textarea
+    id: update
+    attributes:
+      label: Si afecta a una actualización, indica versión instalada, última versión y estado de la entidad update
