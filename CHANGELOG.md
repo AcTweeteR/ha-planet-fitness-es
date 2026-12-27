@@ -2,6 +2,11 @@
 
 Todos los cambios relevantes de este proyecto se documentan en este archivo siguiendo [Versionado Semántico](https://semver.org/lang/es/).
 
+## [0.3.1] — Ciclo de vida nativo de sesiones aiohttp en Home Assistant
+
+### Correcciones
+- **Eliminado aviso de `homeassistant.helpers.frame` al recargar la integración**: las sesiones aisladas creadas con `async_create_clientsession` utilizan el `auto_cleanup=True` nativo de Home Assistant en la configuración de entradas y `detach()` (en lugar de `session.close()`) en sesiones temporales del asistente de configuración, conservando intacto el aislamiento de cookies por entrada y la limpieza de tokens/caché en memoria.
+
 ## [0.3.0] — Auditoría integral, blindaje de reservas, avisos inteligentes y aforo histórico
 
 ### Seguridad y fiabilidad en reservas y cancelaciones (correcciones de auditoría)
