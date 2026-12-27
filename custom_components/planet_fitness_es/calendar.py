@@ -53,11 +53,11 @@ class ClubCoursesCalendar(PlanetFitnessEntity, CalendarEntity):
     async def async_get_events(
         self, hass: HomeAssistant, start_date: datetime, end_date: datetime
     ) -> list[CalendarEvent]:
-        events: list[CalendarEvent] = []
-        for session in self.coordinator.data or []:
-            if session.end > start_date and session.start < end_date:
-                events.append(_course_to_event(session))
-        return events
+        return [
+            _course_to_event(session)
+            for session in self.coordinator.data or []
+            if session.end > start_date and session.start < end_date
+        ]
 
 
 class MemberBookingsCalendar(PlanetFitnessEntity, CalendarEntity):
@@ -81,11 +81,11 @@ class MemberBookingsCalendar(PlanetFitnessEntity, CalendarEntity):
     async def async_get_events(
         self, hass: HomeAssistant, start_date: datetime, end_date: datetime
     ) -> list[CalendarEvent]:
-        events: list[CalendarEvent] = []
-        for booking in self.coordinator.data or []:
-            if booking.end > start_date and booking.start < end_date:
-                events.append(_booking_to_event(booking))
-        return events
+        return [
+            _booking_to_event(booking)
+            for booking in self.coordinator.data or []
+            if booking.end > start_date and booking.start < end_date
+        ]
 
 
 def _course_to_event(session) -> CalendarEvent:

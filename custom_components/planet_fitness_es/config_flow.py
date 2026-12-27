@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -403,36 +404,45 @@ class PlanetFitnessConfigFlow(ConfigFlow, domain=DOMAIN):
 class PlanetFitnessOptionsFlow(OptionsFlow):
     """Configure polling intervals, PF Cuts horizon, and opt-in member features."""
 
+    @staticmethod
+    def _valid_hhmm(value: str) -> bool:
+        if not re.fullmatch(r"\d{2}:\d{2}", value):
+            return False
+        hour, minute = int(value[:2]), int(value[3:])
+        return 0 <= hour <= 23 and 0 <= minute <= 59
+
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
+        errors: dict[str, str] = {}
         if user_input is not None:
-            cleaned = {
-                CONF_CUTS_SCAN_INTERVAL: int(user_input[CONF_CUTS_SCAN_INTERVAL]),
-                CONF_CLUB_SCAN_INTERVAL: int(user_input[CONF_CLUB_SCAN_INTERVAL]),
-                CONF_COURSES_SCAN_INTERVAL: int(user_input[CONF_COURSES_SCAN_INTERVAL]),
-                CONF_HORIZON_DAYS: int(user_input[CONF_HORIZON_DAYS]),
-                CONF_CUTS_WEEKDAYS: list(
-                    user_input.get(CONF_CUTS_WEEKDAYS) or ALL_WEEKDAYS
-                ),
-                CONF_CUTS_TIME_FROM: str(
-                    user_input.get(CONF_CUTS_TIME_FROM) or DEFAULT_CUTS_TIME_FROM
-                )[:5],
-                CONF_CUTS_TIME_TO: str(
-                    user_input.get(CONF_CUTS_TIME_TO) or DEFAULT_CUTS_TIME_TO
-                )[:5],
-            }
-            if self.config_entry.data.get(CONF_AUTH_MODE) == AUTH_MODE_MEMBER:
-                cleaned[CONF_BOOKINGS_SCAN_INTERVAL] = int(
-                    user_input[CONF_BOOKINGS_SCAN_INTERVAL]
-                )
-                cleaned[CONF_ALLOW_BOOKING_WRITES] = bool(
-                    user_input[CONF_ALLOW_BOOKING_WRITES]
-                )
-                cleaned[CONF_ENABLE_ATTENDANCE] = bool(
-                    user_input[CONF_ENABLE_ATTENDANCE]
-                )
-            return self.async_create_entry(data=cleaned)
+            t_from = str(user_input.get(CONF_CUTS_TIME_FROM) or DEFAULT_CUTS_TIME_FROM).strip()
+            t_to = str(user_input.get(CONF_CUTS_TIME_TO) or DEFAULT_CUTS_TIME_TO).strip()
+            if not self._valid_hhmm(t_from) or not self._valid_hhmm(t_to) or t_from > t_to:
+                errors["base"] = "invalid_time_range"
+            else:
+                cleaned = {
+                    CONF_CUTS_SCAN_INTERVAL: int(user_input[CONF_CUTS_SCAN_INTERVAL]),
+                    CONF_CLUB_SCAN_INTERVAL: int(user_input[CONF_CLUB_SCAN_INTERVAL]),
+                    CONF_COURSES_SCAN_INTERVAL: int(user_input[CONF_COURSES_SCAN_INTERVAL]),
+                    CONF_HORIZON_DAYS: int(user_input[CONF_HORIZON_DAYS]),
+                    CONF_CUTS_WEEKDAYS: list(
+                        user_input.get(CONF_CUTS_WEEKDAYS) or ALL_WEEKDAYS
+                    ),
+                    CONF_CUTS_TIME_FROM: t_from,
+                    CONF_CUTS_TIME_TO: t_to,
+                }
+                if self.config_entry.data.get(CONF_AUTH_MODE) == AUTH_MODE_MEMBER:
+                    cleaned[CONF_BOOKINGS_SCAN_INTERVAL] = int(
+                        user_input[CONF_BOOKINGS_SCAN_INTERVAL]
+                    )
+                    cleaned[CONF_ALLOW_BOOKING_WRITES] = bool(
+                        user_input[CONF_ALLOW_BOOKING_WRITES]
+                    )
+                    cleaned[CONF_ENABLE_ATTENDANCE] = bool(
+                        user_input[CONF_ENABLE_ATTENDANCE]
+                    )
+                return self.async_create_entry(data=cleaned)
 
         opts = self.config_entry.options
         fields: dict[Any, Any] = {
@@ -544,4 +554,6 @@ class PlanetFitnessOptionsFlow(OptionsFlow):
                 )
             ] = BooleanSelector()
 
-        return self.async_show_form(step_id="init", data_schema=vol.Schema(fields))
+        return self.async_show_form(
+            step_id="init", data_schema=vol.Schema(fields), errors=errors
+        )

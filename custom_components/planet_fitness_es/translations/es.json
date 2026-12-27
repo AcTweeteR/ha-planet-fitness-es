@@ -73,6 +73,9 @@
           "enable_attendance": "Activar historial de asistencia (datos sensibles)"
         }
       }
+    },
+    "error": {
+      "invalid_time_range": "Introduce horas válidas en formato HH:MM con la hora inicial menor o igual que la final."
     }
   },
   "entity": {

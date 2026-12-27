@@ -73,6 +73,9 @@
           "enable_attendance": "Enable attendance history polling (privacy-sensitive)"
         }
       }
+    },
+    "error": {
+      "invalid_time_range": "Enter valid HH:MM times where start time is not later than end time."
     }
   },
   "entity": {
