@@ -83,6 +83,9 @@ async def test_whitelabel_discovery_and_chunked_pf_cuts() -> None:
 
     def handler(method: str, url: str, **kwargs: Any) -> _FakeResponse:
         params = kwargs.get("params")
+        headers = kwargs.get("headers") or {}
+        assert "User-Agent" in headers
+        assert "HomeAssistant/" not in headers["User-Agent"]
         calls.append((method, url, params))
         if url.endswith("/whitelabelconfigs/web"):
             return _FakeResponse(
