@@ -17,6 +17,7 @@ build/
 dist/
 config/
 .storage/
+tests/testing_config/
 secrets.yaml
 *.db*
 *.log*

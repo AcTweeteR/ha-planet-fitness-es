@@ -3,26 +3,48 @@
 [![Validación](https://github.com/AcTweeteR/ha-planet-fitness-es/actions/workflows/validate.yml/badge.svg)](https://github.com/AcTweeteR/ha-planet-fitness-es/actions/workflows/validate.yml)
 [![Licencia MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-**En desarrollo.** Este repositorio contiene la preparación del proyecto. Todavía no hay una integración instalable. Espera a la [primera versión estable](https://github.com/AcTweeteR/ha-planet-fitness-es/releases) antes de añadirlo. Proyecto independiente, sin afiliación a Planet Fitness, MySports, Sport Alliance ni Home Assistant.
+Integración comunitaria para **Home Assistant** que conecta con el portal oficial de **Planet Fitness España** (`https://miembro.planetfitness.es/`) para consultar disponibilidad de **PF Cuts**, recibir avisos deduplicados de nuevos huecos, seguir horarios, clases, ocupación (cuando el club la publica) y gestionar tus reservas desde Home Assistant y asistentes domésticos.
 
-## Qué queremos resolver
+> Proyecto independiente, sin afiliación a Planet Fitness, MySports, Sport Alliance ni Home Assistant.
 
-La prioridad es saber cuándo queda una cita de peluquería y poder abrir la reserva del club desde Home Assistant. El portal español separa las citas de PF Cuts de las clases. El registro de entradas también es distinto de la acreditación digital para acceder al gimnasio.
+<p align="center">
+  <img src="custom_components/planet_fitness_es/brand/icon.png" alt="Icono original de Planet Fitness España para Home Assistant" width="128" />
+</p>
 
-| Función prevista | Criterio para ofrecerla |
-| --- | --- |
-| PF Cuts | Disponibilidad verificable por club, servicio y fecha. Si solo existe un enlace, se indicará expresamente. |
-| Mis reservas y clases | Calendarios separados con zona horaria del club y cambios sincronizados. |
-| Ocupación | Diferenciar el porcentaje actual del perfil horario habitual. |
-| Asistencia | Historial privado y opcional. |
-| Reservar o cancelar | Solo si el proveedor habilita esa operación para el socio y se confirma su resultado. |
+## Funciones verificadas
 
-## Instalación y actualizaciones previstas
+| Función | Modo público (sin cuenta) | Modo socio (`miembro.planetfitness.es`) | Detalles |
+| --- | --- | --- | --- |
+| **PF Cuts** (huecos y estado) | Sí | Sí (incluye verificación de membresía) | Próximo hueco, nº de huecos en horizonte (hasta 28 días en bloques de ≤7), estado explícito y enlace oficial al portal. |
+| **Avisos de nuevos huecos** | Sí | Sí | Evento `planet_fitness_es_slot_available` deduplicado y persistido entre reinicios y cortes de red. |
+| **Horarios de apertura** | Sí | Sí | Sensor binario `Club abierto`, horario de hoy y próximo cambio (CET/CEST). |
+| **Clases colectivas** | Sí | Sí | Calendario `Clases del club` y sensor de próxima clase con plazas. |
+| **Aforo actual / histórico** | Si el club lo publica | Si el club lo publica | Verifica `utilization/reveal`; separa `%` actual de perfil histórico y nunca inventa personas. |
+| **Mis reservas** | No | Sí | Calendario `Mis reservas` separado de clases y citas disponibles + acción `list_bookings`. |
+| **Reservar / Cancelar** | No | Opcional (desactivado por defecto) | Opt-in explícito, validación previa, confirmación de club/servicio/horario/coste y verificación en `Mis reservas`. |
+| **Historial de asistencia** | No | Opcional (deshabilitado por defecto) | Visitas 30 días, anuales, racha semanal y última fecha. |
+| **QR de entrada** | No | No disponible vía web | Ver [matriz de capacidades](docs/CAPABILITY_MATRIX.md): usa la app oficial *Planet Fitness España II*. |
 
-Una vez publicada la primera versión, abre **Ajustes → Marketplace → Añadir desde enlace**, conecta GitHub desde el asistente oficial y añade `https://github.com/AcTweeteR/ha-planet-fitness-es` como integración. Instala la versión estable y sigue las indicaciones de Home Assistant. Si hace falta, termina desde **Ajustes → Dispositivos y servicios → Añadir integración**.
+## Instalación desde Home Assistant Marketplace
 
-El objetivo inicial es Core 2026.11 o posterior. Se confirmará con pruebas antes de publicar. Para recibir avisos instala desde Marketplace y conserva la conexión con GitHub. Comprueba la entidad de actualización en **Ajustes → Actualizaciones** cuando haya una versión nueva. Una instalación por copia manual no queda gestionada por Marketplace.
+1. Abre **Ajustes → Marketplace → Añadir desde enlace**.
+2. Conecta tu cuenta de GitHub desde el asistente oficial si aún no está vinculada.
+3. Añade la URL del repositorio: `https://github.com/AcTweeteR/ha-planet-fitness-es` (categoría **Integración**).
+4. Instala la última versión estable y reinicia **Home Assistant Core** cuando lo solicite la interfaz.
+5. Configura tu club (en modo público o con cuenta de socio) desde **Ajustes → Dispositivos y servicios → Añadir integración → Planet Fitness España**.
 
-- [Cómo publicar, comprobar una actualización y volver atrás](docs/RELEASES.md)
-- [Seguridad y privacidad](SECURITY.md) · [Contribuir](CONTRIBUTING.md) · [Proyectos de referencia](THIRD_PARTY.md)
-- [Documentación oficial de Marketplace](https://www.home-assistant.io/integrations/marketplace/)
+> **Requisito mínimo:** Home Assistant Core **2026.11.0** o posterior.
+> **Actualizaciones:** al instalar desde Marketplace con GitHub conectado, Home Assistant crea automáticamente la entidad `update` y muestra las nuevas versiones y sus notas en **Ajustes → Actualizaciones**.
+
+## Privacidad y datos conservados en Home Assistant
+
+- Las credenciales (solo si eliges el modo socio) se almacenan cifradas/gestionadas por Home Assistant en `config_entries` (incluidas en copias de seguridad de HA) y únicamente se envían por HTTPS verificado a `https://miembro.planetfitness.es`.
+- Los identificadores únicos (`unique_id`), estados, atributos, eventos y diagnósticos **nunca** almacenan correos, contraseñas, nombres personales, números de socio, direcciones privadas ni códigos QR.
+- El historial de asistencia es opcional y sus entidades están deshabilitadas por defecto.
+
+## Documentación
+
+- [Matriz de capacidades y límites del proveedor](docs/CAPABILITY_MATRIX.md)
+- [Automatizaciones y uso con asistentes domésticos](docs/AUTOMATIONS.md)
+- [Publicación, actualizaciones A → B y reversión](docs/RELEASES.md)
+- [Seguridad y privacidad](SECURITY.md) · [Contribuir](CONTRIBUTING.md) · [Procedencia de terceros](THIRD_PARTY.md)

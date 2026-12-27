@@ -1,0 +1,156 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Planet Fitness España",
+        "description": "Choose whether to connect in public club mode (no credentials) or with your personal member account on miembro.planetfitness.es.",
+        "data": {
+          "auth_mode": "Connection mode"
+        }
+      },
+      "credentials": {
+        "title": "Member account",
+        "description": "Sign in with your Planet Fitness España credentials. Credentials are only sent over verified HTTPS to miembro.planetfitness.es.",
+        "data": {
+          "email": "Email address",
+          "password": "Password"
+        }
+      },
+      "club": {
+        "title": "Select club",
+        "description": "Choose the Planet Fitness España club to monitor.",
+        "data": {
+          "studio_id": "Club"
+        }
+      },
+      "services": {
+        "title": "Select appointment services",
+        "description": "Choose the bookable services (such as PF Cuts) to track for this club.",
+        "data": {
+          "benefit_ids": "Monitored services"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Reauthenticate Planet Fitness España",
+        "description": "Your session or credentials expired. Sign in again to restore access to miembro.planetfitness.es.",
+        "data": {
+          "email": "Email address",
+          "password": "Password"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Unable to connect to miembro.planetfitness.es.",
+      "invalid_auth": "Invalid email or password.",
+      "forbidden": "Access was denied for this account.",
+      "invalid_club": "The selected club could not be validated.",
+      "wrong_account": "The credentials belong to a different account than this entry.",
+      "unknown": "Unexpected error while validating configuration."
+    },
+    "abort": {
+      "already_configured": "This club or member account is already configured.",
+      "cannot_connect": "Unable to load clubs from miembro.planetfitness.es.",
+      "reauth_successful": "Reauthentication succeeded.",
+      "reconfigure_successful": "Configuration updated.",
+      "wrong_account": "The configuration does not match the original account or club."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Planet Fitness España options",
+        "description": "Adjust polling intervals, PF Cuts lookahead horizon, and optional member capabilities.",
+        "data": {
+          "cuts_scan_interval": "PF Cuts polling interval",
+          "horizon_days": "PF Cuts search horizon (days)",
+          "club_scan_interval": "Club & occupancy polling interval",
+          "courses_scan_interval": "Classes polling interval",
+          "bookings_scan_interval": "My bookings polling interval",
+          "allow_booking_writes": "Allow booking and cancellation actions",
+          "enable_attendance": "Enable attendance history polling (privacy-sensitive)"
+        }
+      }
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "club_open": {
+        "name": "Club open"
+      },
+      "cuts_available": {
+        "name": "{service} available"
+      }
+    },
+    "calendar": {
+      "club_classes": {
+        "name": "Club classes"
+      },
+      "member_bookings": {
+        "name": "My bookings"
+      }
+    },
+    "sensor": {
+      "cuts_next_slot": {
+        "name": "{service} next slot"
+      },
+      "cuts_slot_count": {
+        "name": "{service} available slots"
+      },
+      "cuts_status": {
+        "name": "{service} status",
+        "state": {
+          "available": "Available",
+          "no_slots": "No slots in window",
+          "agenda_not_published": "Schedule not published",
+          "club_closed": "Club closed",
+          "service_not_included": "Not included in membership"
+        }
+      },
+      "cuts_last_update": {
+        "name": "PF Cuts last successful check"
+      },
+      "club_occupancy_percent": {
+        "name": "Current occupancy"
+      },
+      "club_occupancy_level": {
+        "name": "Occupancy level",
+        "state": {
+          "low": "Low",
+          "normal": "Normal",
+          "high": "High",
+          "not_published": "Not published by club"
+        }
+      },
+      "club_active_checkins": {
+        "name": "Active check-ins"
+      },
+      "club_today_hours": {
+        "name": "Today opening hours"
+      },
+      "club_next_hours_change": {
+        "name": "Next opening or closing"
+      },
+      "club_next_class": {
+        "name": "Next class"
+      },
+      "member_next_booking": {
+        "name": "Next booking"
+      },
+      "member_bookings_count": {
+        "name": "Upcoming bookings"
+      },
+      "attendance_visits_30d": {
+        "name": "Visits (last 30 days)"
+      },
+      "attendance_visits_year": {
+        "name": "Visits (this year)"
+      },
+      "attendance_weekly_streak": {
+        "name": "Weekly visit streak"
+      },
+      "attendance_last_visit": {
+        "name": "Last visit"
+      }
+    }
+  }
+}

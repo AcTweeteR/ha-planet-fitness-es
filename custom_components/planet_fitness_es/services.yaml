@@ -1,0 +1,168 @@
+check_availability:
+  name: Consultar disponibilidad de citas (PF Cuts)
+  description: Consulta los huecos disponibles en el portal oficial para el club y servicios configurados. Devuelve los turnos encontrados y el enlace oficial al portal.
+  fields:
+    entry_id:
+      name: Entrada de configuración
+      description: Identificador de la entrada si hay varios clubes configurados.
+      required: false
+      selector:
+        text:
+    benefit_id:
+      name: Identificador de servicio
+      description: Filtra la consulta a un servicio concreto (por ejemplo, PF Cuts Hombre o PF CUTS Mujer).
+      required: false
+      selector:
+        number:
+          min: 1
+          mode: box
+    horizon_days:
+      name: Horizonte en días
+      description: Número de días a consultar (entre 1 y 28). Se divide automáticamente en ventanas de hasta 7 días.
+      required: false
+      default: 14
+      selector:
+        number:
+          min: 1
+          max: 28
+          mode: slider
+    start_date:
+      name: Fecha inicial
+      description: Fecha inicial opcional en formato AAAA-MM-DD.
+      required: false
+      selector:
+        text:
+
+list_bookings:
+  name: Listar mis reservas
+  description: Devuelve las próximas reservas activas de la cuenta de socio autenticada.
+  fields:
+    entry_id:
+      name: Entrada de configuración
+      description: Identificador de la entrada si hay varias cuentas configuradas.
+      required: false
+      selector:
+        text:
+
+book_appointment:
+  name: Reservar cita individual (PF Cuts)
+  description: Reserva un turno disponible si las escrituras están activadas explícitamente en opciones y todos los parámetros de confirmación coinciden. Verifica el resultado en Mis reservas.
+  fields:
+    entry_id:
+      name: Entrada de configuración
+      required: false
+      selector:
+        text:
+    club_name:
+      name: Nombre del club
+      description: Debe coincidir exactamente con el club configurado.
+      required: true
+      selector:
+        text:
+    benefit_id:
+      name: Identificador del servicio
+      required: true
+      selector:
+        number:
+          min: 1
+          mode: box
+    service_name:
+      name: Nombre del servicio
+      description: Debe coincidir exactamente con el servicio consultado.
+      required: true
+      selector:
+        text:
+    start_datetime:
+      name: Inicio del turno
+      description: Fecha y hora ISO 8601 con zona horaria del turno.
+      required: true
+      selector:
+        text:
+    end_datetime:
+      name: Fin del turno
+      description: Fecha y hora ISO 8601 con zona horaria del turno.
+      required: true
+      selector:
+        text:
+    acknowledged_cost:
+      name: Coste confirmado (EUR)
+      description: Importe confirmado para la reserva (0 si está incluida en la membresía).
+      required: true
+      selector:
+        number:
+          min: 0
+          step: 0.01
+          mode: box
+    acknowledged_terms:
+      name: Condiciones aceptadas
+      required: true
+      selector:
+        boolean:
+    confirm:
+      name: Confirmación explícita
+      required: true
+      selector:
+        boolean:
+
+book_class:
+  name: Reservar clase colectiva
+  description: Reserva una plaza en una clase del club si las escrituras están habilitadas explícitamente en opciones. Verifica el resultado en Mis reservas.
+  fields:
+    entry_id:
+      name: Entrada de configuración
+      required: false
+      selector:
+        text:
+    club_name:
+      name: Nombre del club
+      required: true
+      selector:
+        text:
+    course_id:
+      name: Identificador de la clase
+      required: true
+      selector:
+        number:
+          min: 1
+          mode: box
+    class_name:
+      name: Nombre de la clase
+      required: true
+      selector:
+        text:
+    waiting_list:
+      name: Lista de espera
+      required: false
+      default: false
+      selector:
+        boolean:
+    acknowledged_terms:
+      name: Condiciones aceptadas
+      required: true
+      selector:
+        boolean:
+    confirm:
+      name: Confirmación explícita
+      required: true
+      selector:
+        boolean:
+
+cancel_booking:
+  name: Cancelar reserva propia
+  description: Cancela una reserva existente tras verificar titularidad y reglas de cancelación en Mis reservas.
+  fields:
+    entry_id:
+      name: Entrada de configuración
+      required: false
+      selector:
+        text:
+    booking_id:
+      name: Identificador de la reserva
+      required: true
+      selector:
+        text:
+    confirm:
+      name: Confirmación explícita
+      required: true
+      selector:
+        boolean:
