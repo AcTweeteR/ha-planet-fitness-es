@@ -55,6 +55,7 @@ async def async_setup_entry(
         ClubTodayHoursSensor(runtime.club, entry),
         ClubNextClassSensor(runtime.courses, entry),
         CutsLastUpdateSensor(runtime.cuts, entry),
+        ActiveWatchesSensor(runtime.cuts, entry),
     ]
 
     benefit_ids = sorted((runtime.cuts.data or {}).keys()) or list(
@@ -328,6 +329,39 @@ class CutsLastUpdateSensor(PlanetFitnessEntity, SensorEntity):
     @property
     def native_value(self) -> datetime | None:
         return self.coordinator.last_successful_update
+
+
+class ActiveWatchesSensor(PlanetFitnessEntity, SensorEntity):
+    """Number and privacy-safe summary of active autonomous PF Cuts watches."""
+
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_icon = "mdi:radar"
+    _attr_translation_key = "active_watches"
+
+    def __init__(
+        self, coordinator: CutsCoordinator, entry: PlanetFitnessConfigEntry
+    ) -> None:
+        super().__init__(coordinator, entry, "active_watches")
+
+    @property
+    def native_value(self) -> int:
+        if self.coordinator._watches is None:
+            return 0
+        return self.coordinator._watches.active_count
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        if self.coordinator._watches is None:
+            return {
+                "active_watches_count": 0,
+                "watches": [],
+                "recent_activity": [],
+                "poll_interval_minutes": self.coordinator.effective_poll_interval_minutes,
+            }
+        snap = self.coordinator._watches.snapshot_public_summary()
+        snap["poll_interval_minutes"] = self.coordinator.effective_poll_interval_minutes
+        snap["adaptive_polling"] = self.coordinator.adaptive_polling
+        return snap
 
 
 class ClubOccupancyPercentSensor(PlanetFitnessEntity, SensorEntity):

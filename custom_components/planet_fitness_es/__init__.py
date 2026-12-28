@@ -16,17 +16,23 @@ from .api import PlanetFitnessClient
 from .confirmations import ConfirmationStore
 from .const import (
     ALL_WEEKDAYS,
+    CONF_ACCOUNT_HASH,
+    CONF_ADAPTIVE_POLLING,
     CONF_ALERT_COOLDOWN_MINUTES,
     CONF_ALERT_GROUP_SLOTS,
     CONF_ALERT_MAX_DAYS,
     CONF_ALERT_MODE,
+    CONF_ALLOW_AUTO_BOOKING,
+    CONF_ALLOW_CONTINGENT_BOOKING,
     CONF_CUTS_TIME_FROM,
     CONF_CUTS_TIME_TO,
     CONF_CUTS_WEEKDAYS,
     CONF_EMAIL,
+    CONF_ENABLE_ALERTS,
     CONF_PASSWORD,
     CONF_STUDIO_ID,
     CONF_STUDIO_NAME,
+    CONF_STUDIO_TIMEZONE,
     CONFIG_VERSION,
     DEFAULT_ALERT_COOLDOWN_MINUTES,
     DEFAULT_ALERT_GROUP_SLOTS,
@@ -34,6 +40,7 @@ from .const import (
     DEFAULT_ALERT_MODE,
     DEFAULT_CUTS_TIME_FROM,
     DEFAULT_CUTS_TIME_TO,
+    DEFAULT_TIMEZONE,
     DOMAIN,
 )
 from .coordinator import (
@@ -93,6 +100,15 @@ async def async_migrate_entry(
         hass.config_entries.async_update_entry(entry, options=new_options, version=3)
         _LOGGER.info("Migrated Planet Fitness España config entry to v3")
 
+    if entry.version < 4:
+        # Preserve existing allow_booking_writes untouched; default new write gates to False
+        new_options.setdefault(CONF_ALLOW_AUTO_BOOKING, False)
+        new_options.setdefault(CONF_ALLOW_CONTINGENT_BOOKING, False)
+        new_options.setdefault(CONF_ADAPTIVE_POLLING, True)
+        new_options.setdefault(CONF_ENABLE_ALERTS, True)
+        hass.config_entries.async_update_entry(entry, options=new_options, version=4)
+        _LOGGER.info("Migrated Planet Fitness España config entry to v4")
+
     return True
 
 
@@ -114,7 +130,17 @@ async def async_setup_entry(
 
     club = ClubCoordinator(hass, entry, client)
     bookings = BookingsCoordinator(hass, entry, client) if member_mode else None
-    watches = WatchManager(hass, entry.entry_id)
+    watches = WatchManager(
+        hass,
+        entry.entry_id,
+        studio_id=int(entry.data[CONF_STUDIO_ID]),
+        studio_name=str(
+            entry.data.get(CONF_STUDIO_NAME, f"Club {entry.data[CONF_STUDIO_ID]}")
+        ),
+        zone_id=str(entry.data.get(CONF_STUDIO_TIMEZONE, DEFAULT_TIMEZONE)),
+        account_hash=entry.data.get(CONF_ACCOUNT_HASH),
+    )
+    await watches.async_load()
     confirmations = ConfirmationStore()
     cuts = CutsCoordinator(
         hass,
@@ -124,6 +150,7 @@ async def async_setup_entry(
         bookings_coordinator=bookings,
         watches=watches,
     )
+    cuts.refresh_adaptive_interval()
     courses = CoursesCoordinator(hass, entry, client)
     attendance = (
         AttendanceCoordinator(hass, entry, client)
@@ -176,8 +203,8 @@ async def async_setup_entry(
     )
 
     entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     await async_register_services(hass)
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
 
 
@@ -210,8 +237,10 @@ async def async_remove_entry(
     release_write_lock(entry.entry_id)
     store: Store[dict] = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.cuts_slots")
     await store.async_remove()
-    watch_store: Store[dict] = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.watches")
-    await watch_store.async_remove()
+    watch_store_v1: Store[dict] = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.watches")
+    await watch_store_v1.async_remove()
+    watch_store_v2: Store[dict] = Store(hass, 2, f"{DOMAIN}.{entry.entry_id}.watches")
+    await watch_store_v2.async_remove()
 
 
 async def _async_reload_entry(

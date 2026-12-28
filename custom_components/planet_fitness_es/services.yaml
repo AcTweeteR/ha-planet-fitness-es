@@ -55,6 +55,14 @@ check_availability:
       required: false
       selector:
         text:
+    match_mode:
+      name: Modo de comprobación de franja horaria
+      description: full exige que la cita completa (inicio y fin) quepa en la franja; start_only comprueba solo la hora de inicio.
+      required: false
+      default: full
+      selector:
+        select:
+          options: [full, start_only]
     use_cached:
       name: Usar datos en caché
       required: false
@@ -415,8 +423,8 @@ execute_confirmed_operation:
         boolean:
 
 create_watch:
-  name: Crear búsqueda temporal de citas (PF Cuts)
-  description: Crea un aviso temporal deduplicado con fecha límite y caducidad automática que emite el evento planet_fitness_es_watch_matched cuando aparezcan huecos compatibles.
+  name: Crear búsqueda autónoma de citas (PF Cuts)
+  description: Crea una búsqueda persistente en HAOS (0 consumo periódico de IA) en modo notify_only, notify_and_select, auto_book o better_slot con caducidad exacta en la zona horaria del club.
   fields:
     entry_id:
       name: Entrada de configuración
@@ -424,7 +432,7 @@ create_watch:
       selector:
         text:
     label:
-      name: Descripción del aviso
+      name: Descripción de la búsqueda
       required: false
       default: Búsqueda temporal PF Cuts
       selector:
@@ -436,6 +444,11 @@ create_watch:
         number:
           min: 1
           mode: box
+    service_name:
+      name: Nombre del servicio (opcional)
+      required: false
+      selector:
+        text:
     start_date:
       name: Fecha inicial (AAAA-MM-DD)
       required: false
@@ -463,45 +476,125 @@ create_watch:
       required: false
       selector:
         text:
+    match_mode:
+      name: Comprobación de franja (full o start_only)
+      required: false
+      default: full
+      selector:
+        select:
+          options: [full, start_only]
+    mode:
+      name: Modalidad de búsqueda
+      required: false
+      default: notify_only
+      selector:
+        select:
+          options: [notify_only, notify_and_select, auto_book, better_slot]
+    preference:
+      name: Preferencia de ordenación
+      required: false
+      default: earliest
+      selector:
+        select:
+          options: [earliest, latest, nearest_time, before_next_booking, any]
+    preferred_time:
+      name: Hora preferida para nearest_time (HH:MM)
+      required: false
+      selector:
+        text:
+    preferred_days:
+      name: Prioridad de días
+      required: false
+      selector:
+        select:
+          multiple: true
+          options: [mon, tue, wed, thu, fri, sat, sun]
     before_next_booking:
       name: Solo anteriores a mi próxima reserva
       required: false
       default: false
       selector:
         boolean:
-    ttl_hours:
-      name: Caducidad (horas)
+    min_lead_minutes:
+      name: Antelación mínima (minutos)
       required: false
-      default: 72
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 240
+          mode: box
+    ttl_hours:
+      name: Caducidad máxima opcional (horas)
+      required: false
       selector:
         number:
           min: 1
-          max: 672
+          max: 1440
           mode: box
     requester_id:
-      name: Solicitante (opcional)
+      name: Solicitante autorizado
       required: false
       selector:
         text:
     chat_id:
-      name: Chat de destino (opcional)
+      name: Chat de destino
       required: false
       selector:
         text:
+    authorize_auto_book:
+      name: Autorización anticipada explícita para auto_book
+      required: false
+      default: false
+      selector:
+        boolean:
+    max_cost_amount:
+      name: Coste máximo autorizado
+      required: false
+      default: 0.00
+      selector:
+        number:
+          min: 0
+          step: 0.01
+          mode: box
+    authorized_currency:
+      name: Moneda autorizada (ISO 4217)
+      required: false
+      default: EUR
+      selector:
+        text:
+    allow_contingent:
+      name: Autorizar consumo de bono o prestación limitada
+      required: false
+      default: false
+      selector:
+        boolean:
+    allow_waiting_list:
+      name: Autorizar lista de espera
+      required: false
+      default: false
+      selector:
+        boolean:
 
 list_watches:
-  name: Listar búsquedas temporales activas
-  description: Devuelve las búsquedas temporales de PF Cuts vigentes y purga las caducadas.
+  name: Listar búsquedas activas
+  description: Devuelve las búsquedas autónomas vigentes (u opcionalmente finalizadas) y el intervalo adaptativo actual.
   fields:
     entry_id:
       name: Entrada de configuración
       required: false
       selector:
         text:
+    include_finished:
+      name: Incluir finalizadas recientes
+      required: false
+      default: false
+      selector:
+        boolean:
 
-cancel_watch:
-  name: Cancelar búsqueda temporal
-  description: Cancela y elimina una búsqueda temporal activa mediante su watch_id.
+get_watch:
+  name: Consultar detalle de una búsqueda
+  description: Devuelve el estado completo, última comprobación, autorización y contexto de selección de una búsqueda.
   fields:
     entry_id:
       name: Entrada de configuración
@@ -513,3 +606,346 @@ cancel_watch:
       required: true
       selector:
         text:
+
+update_watch:
+  name: Modificar una búsqueda activa
+  description: Actualiza fechas, franja horaria, días o preferencias de una búsqueda activa, invalidando selecciones previas y revocando autorizaciones ampliadas salvo reautorización explícita.
+  fields:
+    entry_id:
+      name: Entrada de configuración
+      required: false
+      selector:
+        text:
+    watch_id:
+      name: Identificador de la búsqueda
+      required: true
+      selector:
+        text:
+    label:
+      name: Nueva descripción
+      required: false
+      selector:
+        text:
+    start_date:
+      name: Nueva fecha inicial (AAAA-MM-DD)
+      required: false
+      selector:
+        text:
+    end_date:
+      name: Nueva fecha límite (AAAA-MM-DD)
+      required: false
+      selector:
+        text:
+    weekdays:
+      name: Días preferidos
+      required: false
+      selector:
+        select:
+          multiple: true
+          options: [mon, tue, wed, thu, fri, sat, sun]
+    time_from:
+      name: Nueva hora mínima (HH:MM)
+      required: false
+      selector:
+        text:
+    time_to:
+      name: Nueva hora máxima (HH:MM)
+      required: false
+      selector:
+        text:
+    match_mode:
+      name: Modo de comprobación de franja
+      required: false
+      selector:
+        select:
+          options: [full, start_only]
+    mode:
+      name: Modalidad
+      required: false
+      selector:
+        select:
+          options: [notify_only, notify_and_select, auto_book, better_slot]
+    preference:
+      name: Preferencia de ordenación
+      required: false
+      selector:
+        select:
+          options: [earliest, latest, nearest_time, before_next_booking, any]
+    preferred_time:
+      name: Hora preferida (HH:MM)
+      required: false
+      selector:
+        text:
+    preferred_days:
+      name: Prioridad de días
+      required: false
+      selector:
+        select:
+          multiple: true
+          options: [mon, tue, wed, thu, fri, sat, sun]
+    before_next_booking:
+      name: Solo anteriores a próxima reserva
+      required: false
+      selector:
+        boolean:
+    reauthorize_auto_book:
+      name: Reautorizar reserva automática tras ampliar alcance
+      required: false
+      default: false
+      selector:
+        boolean:
+
+pause_watch:
+  name: Pausar búsqueda activa
+  description: Pausa temporalmente la evaluación de una búsqueda sin eliminarla.
+  fields:
+    entry_id:
+      name: Entrada de configuración
+      required: false
+      selector:
+        text:
+    watch_id:
+      name: Identificador de la búsqueda
+      required: true
+      selector:
+        text:
+
+resume_watch:
+  name: Reanudar búsqueda pausada
+  description: Reactiva una búsqueda pausada si no ha caducado.
+  fields:
+    entry_id:
+      name: Entrada de configuración
+      required: false
+      selector:
+        text:
+    watch_id:
+      name: Identificador de la búsqueda
+      required: true
+      selector:
+        text:
+
+cancel_watch:
+  name: Cancelar búsqueda autónoma
+  description: Cancela únicamente la búsqueda y revoca sus autorizaciones pendientes (nunca cancela reservas reales).
+  fields:
+    entry_id:
+      name: Entrada de configuración
+      required: false
+      selector:
+        text:
+    watch_id:
+      name: Identificador de la búsqueda
+      required: true
+      selector:
+        text:
+
+cancel_all_watches:
+  name: Cancelar todas las búsquedas activas
+  description: Cancela todas las búsquedas activas (sin afectar a ninguna reserva real).
+  fields:
+    entry_id:
+      name: Entrada de configuración
+      required: false
+      selector:
+        text:
+    requester_id:
+      name: Filtrar por solicitante (opcional)
+      required: false
+      selector:
+        text:
+
+get_watch_matches:
+  name: Consultar citas encontradas por una búsqueda
+  description: Devuelve las opciones compatibles en caché ordenadas por preferencias y el contexto de selección activo.
+  fields:
+    entry_id:
+      name: Entrada de configuración
+      required: false
+      selector:
+        text:
+    watch_id:
+      name: Identificador de la búsqueda
+      required: true
+      selector:
+        text:
+
+select_watch_slot:
+  name: Seleccionar y reservar una opción presentada
+  description: Ejecuta la reserva exacta de una opción numerada (u hora) de una lista ya presentada, validando solicitante, chat, vigencia, disponibilidad y coste.
+  fields:
+    entry_id:
+      name: Entrada de configuración
+      required: false
+      selector:
+        text:
+    watch_id:
+      name: Identificador de la búsqueda
+      required: true
+      selector:
+        text:
+    requester_id:
+      name: Solicitante autorizado
+      required: true
+      selector:
+        text:
+    chat_id:
+      name: Identificador del chat
+      required: true
+      selector:
+        text:
+    option_index:
+      name: Número de opción (1..10)
+      required: false
+      selector:
+        number:
+          min: 1
+          max: 10
+          mode: box
+    time_hhmm:
+      name: Hora exacta de la opción (HH:MM)
+      required: false
+      selector:
+        text:
+    confirm:
+      name: Confirmación explícita
+      required: false
+      default: true
+      selector:
+        boolean:
+    acknowledged_contingent:
+      name: Acepta consumo de prestación limitada
+      required: false
+      default: false
+      selector:
+        boolean:
+
+authorize_auto_booking:
+  name: Autorizar reserva automática en una búsqueda
+  description: Otorga autorización anticipada delimitada y revocable a una búsqueda existente para pasar a modo auto_book.
+  fields:
+    entry_id:
+      name: Entrada de configuración
+      required: false
+      selector:
+        text:
+    watch_id:
+      name: Identificador de la búsqueda
+      required: true
+      selector:
+        text:
+    requester_id:
+      name: Solicitante titular
+      required: true
+      selector:
+        text:
+    chat_id:
+      name: Chat autorizado
+      required: true
+      selector:
+        text:
+    max_cost_amount:
+      name: Coste máximo autorizado
+      required: false
+      default: 0.00
+      selector:
+        number:
+          min: 0
+          step: 0.01
+          mode: box
+    authorized_currency:
+      name: Moneda autorizada (ISO 4217)
+      required: false
+      default: EUR
+      selector:
+        text:
+    allow_contingent:
+      name: Autorizar consumo de prestación limitada
+      required: false
+      default: false
+      selector:
+        boolean:
+    allow_waiting_list:
+      name: Autorizar lista de espera
+      required: false
+      default: false
+      selector:
+        boolean:
+
+revoke_auto_booking:
+  name: Revocar reserva automática de una búsqueda
+  description: Revoca inmediatamente la autorización anticipada manteniendo la búsqueda en modo solo aviso/selección.
+  fields:
+    entry_id:
+      name: Entrada de configuración
+      required: false
+      selector:
+        text:
+    watch_id:
+      name: Identificador de la búsqueda
+      required: true
+      selector:
+        text:
+    fallback_mode:
+      name: Modo tras revocación
+      required: false
+      default: notify_and_select
+      selector:
+        select:
+          options: [notify_only, notify_and_select]
+
+get_watch_history:
+  name: Consultar historial reciente de búsquedas
+  description: Devuelve el registro acotado (máximo 30 entradas, sin PII) de avisos, reservas, caducidades e incidencias de búsquedas.
+  fields:
+    entry_id:
+      name: Entrada de configuración
+      required: false
+      selector:
+        text:
+
+handle_reply:
+  name: Procesar respuesta conversacional local (0 IA)
+  description: Interpreta localmente respuestas cortas (1, 2, la segunda, cógela, sigue buscando, cancela la búsqueda) cuando existe un contexto activo inequívoco, sin invocar ningún modelo de IA.
+  fields:
+    entry_id:
+      name: Entrada de configuración
+      required: false
+      selector:
+        text:
+    text:
+      name: Texto del mensaje recibido
+      required: true
+      selector:
+        text:
+    requester_id:
+      name: Identidad verificada del remitente
+      required: true
+      selector:
+        text:
+    chat_id:
+      name: Identificador del chat
+      required: true
+      selector:
+        text:
+    message_id:
+      name: ID único del mensaje para deduplicación
+      required: false
+      selector:
+        text:
+    quoted_message_id:
+      name: ID del mensaje citado (si aplica)
+      required: false
+      selector:
+        text:
+    watch_id:
+      name: Identificador explícito de búsqueda (opcional)
+      required: false
+      selector:
+        text:
+    acknowledged_contingent:
+      name: Acepta consumo de prestación limitada
+      required: false
+      default: false
+      selector:
+        boolean:

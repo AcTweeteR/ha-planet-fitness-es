@@ -78,10 +78,14 @@
           "alert_cooldown_minutes": "Enfriamiento entre avisos (minutos, 0 = sin límite)",
           "alert_max_days": "Ventana de días para modo 'Próximos días'",
           "alert_group_slots": "Agrupar varios huecos nuevos en un solo evento",
+          "enable_alerts": "Activar avisos de disponibilidad y búsquedas",
+          "adaptive_polling": "Frecuencia adaptativa según cercanía de búsquedas activas",
           "club_scan_interval": "Intervalo de club y aforo",
           "courses_scan_interval": "Intervalo de clases",
           "bookings_scan_interval": "Intervalo de Mis reservas",
-          "allow_booking_writes": "Permitir reservas y cancelaciones",
+          "allow_booking_writes": "Permitir reservas y cancelaciones con confirmación inmediata",
+          "allow_auto_booking": "Permitir búsquedas con reserva automática anticipada",
+          "allow_contingent_booking": "Permitir consumo de bonos o prestaciones bajo autorización expresa",
           "enable_attendance": "Activar historial de asistencia (datos sensibles)"
         }
       }
@@ -157,6 +161,9 @@
       },
       "cuts_last_update": {
         "name": "Última comprobación correcta PF Cuts"
+      },
+      "active_watches": {
+        "name": "Búsquedas activas"
       },
       "club_occupancy_percent": {
         "name": "Aforo actual"

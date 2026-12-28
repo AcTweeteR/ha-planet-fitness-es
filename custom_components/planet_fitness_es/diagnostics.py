@@ -38,6 +38,10 @@ TO_REDACT = {
     "birthDate",
     "email",
     "address",
+    "requester_id",
+    "chat_id",
+    "confirmation_token",
+    "auth_id",
 }
 
 
@@ -102,6 +106,9 @@ async def async_get_config_entry_diagnostics(
                 "alert_cooldown_minutes": runtime.cuts.alert_cooldown_minutes,
                 "alert_group_slots": runtime.cuts.alert_group_slots,
                 "pending_notifications": runtime.cuts.pending_notification_count,
+                "active_watches_count": runtime.watches.active_count,
+                "effective_poll_interval_minutes": runtime.cuts.effective_poll_interval_minutes,
+                "adaptive_polling": runtime.cuts.adaptive_polling,
                 "services_monitored": len(cuts_data),
                 "services_summary": [
                     {
