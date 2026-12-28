@@ -101,6 +101,7 @@ async def async_get_config_entry_diagnostics(
                 "alert_mode": runtime.cuts.alert_mode,
                 "alert_cooldown_minutes": runtime.cuts.alert_cooldown_minutes,
                 "alert_group_slots": runtime.cuts.alert_group_slots,
+                "pending_notifications": runtime.cuts.pending_notification_count,
                 "services_monitored": len(cuts_data),
                 "services_summary": [
                     {

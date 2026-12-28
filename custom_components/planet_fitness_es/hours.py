@@ -78,6 +78,34 @@ class ClubHours:
             span.as_text() for span in self.spans if span.weekday == day.weekday()
         ]
 
+    def special_hours_info(self, day: date) -> dict[str, object]:
+        """Detect holiday closures or shortened/special schedules compared to normal weekdays."""
+        if self.is_closed_date(day):
+            return {"is_special": True, "reason": "closing_period", "windows": []}
+        windows = self.today_windows(day)
+        if not self.spans:
+            return {"is_special": False, "reason": None, "windows": windows}
+        if not windows:
+            return {"is_special": True, "reason": "closed_weekday", "windows": []}
+
+        # Compare weekdays (Mon-Fri) against the modal weekday schedule to catch holiday hours
+        if day.weekday() < 5:
+            weekday_patterns: dict[tuple[str, ...], int] = {}
+            for wd in range(5):
+                pat = tuple(s.as_text() for s in self.spans if s.weekday == wd)
+                if pat:
+                    weekday_patterns[pat] = weekday_patterns.get(pat, 0) + 1
+            if weekday_patterns:
+                modal_pat = max(weekday_patterns.items(), key=lambda kv: kv[1])[0]
+                if tuple(windows) != modal_pat and weekday_patterns[modal_pat] >= 2:
+                    return {
+                        "is_special": True,
+                        "reason": "reduced_or_special_hours",
+                        "windows": windows,
+                        "typical_windows": list(modal_pat),
+                    }
+        return {"is_special": False, "reason": None, "windows": windows}
+
     def is_closed_range(self, start_day: date, end_day: date) -> bool:
         """Return True if every day in [start_day, end_day] is closed."""
         if not self.spans:

@@ -148,7 +148,7 @@ def make_availability(
                     else CostClassification.PAID
                 ),
                 amount=dec,
-                currency="EUR",
+                currency=None if dec == Decimal(0) else "EUR",
             )
     return BenefitAvailability(
         studio_id=studio_id,
@@ -200,7 +200,7 @@ def make_course(
         or PricingInfo(
             classification=CostClassification.INCLUDED_IN_MEMBERSHIP,
             amount=Decimal("0.00"),
-            currency="EUR",
+            currency=None,
         ),
     )
 

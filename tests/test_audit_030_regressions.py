@@ -281,7 +281,7 @@ def test_pricing_parser_and_decimal_validation() -> None:
     assert _parse_pricing_info({}).classification == CostClassification.UNKNOWN
     assert (
         _parse_pricing_info({"usable": False, "money": None}).classification
-        == CostClassification.UNKNOWN
+        == CostClassification.NOT_AVAILABLE
     )
     assert (
         _parse_pricing_info({"money": {"amount": 10}}).classification
@@ -289,7 +289,12 @@ def test_pricing_parser_and_decimal_validation() -> None:
     )  # missing currency
     assert (
         _parse_pricing_info(
-            {"usable": True, "money": None, "priceAndTaxInformation": None}
+            {
+                "state": "MEMBER_ONLY",
+                "usable": True,
+                "money": None,
+                "priceAndTaxInformation": None,
+            }
         ).classification
         == CostClassification.INCLUDED_IN_MEMBERSHIP
     )
@@ -369,7 +374,10 @@ async def test_book_appointment_blocks_unknown_cost_currency_and_price_drift(
                     return_response=True,
                 )
 
-        # 3. Currency mismatch -> blocked
+        # 3. Currency mismatch on paid item -> blocked
+        client.async_get_benefit_availability = AsyncMock(
+            return_value=make_availability(slots=(slot,), cost_amount=10.00)
+        )
         with pytest.raises(ServiceValidationError, match="currency"):
             await hass.services.async_call(
                 DOMAIN,
@@ -380,7 +388,7 @@ async def test_book_appointment_blocks_unknown_cost_currency_and_price_drift(
                     "service_name": "PF Cuts Hombre",
                     "start_datetime": slot.raw_start,
                     "end_datetime": slot.raw_end,
-                    "acknowledged_cost": 0.0,
+                    "acknowledged_cost": 10.0,
                     "acknowledged_currency": "USD",
                     "acknowledged_terms": True,
                     "confirm": True,
@@ -423,7 +431,7 @@ async def test_book_appointment_blocks_unknown_cost_currency_and_price_drift(
     [
         (404, None, CancellationPolicyStatus.UNKNOWN_POLICY, False),
         (200, {}, CancellationPolicyStatus.UNKNOWN_POLICY, False),
-        (200, {"irrelevant": 1}, CancellationPolicyStatus.UNKNOWN_POLICY, False),
+        (200, {"irrelevant": 1}, CancellationPolicyStatus.INCOMPLETE_INFO, False),
         (
             200,
             {"cancelationType": "CANCELATION_NOT_POSSIBLE"},

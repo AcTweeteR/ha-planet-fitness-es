@@ -359,17 +359,40 @@ class ClubOccupancyPercentSensor(PlanetFitnessEntity, SensorEntity):
         tz = parse_zone(snap.detail.zone_id)
         now_local = datetime.now(tz)
         today_name = now_local.strftime("%A").upper()
+        tomorrow_name = (now_local + timedelta(days=1)).strftime("%A").upper()
         historic_today = occ.historic_weekday_hourly.get(today_name, ())
+        historic_tomorrow = occ.historic_weekday_hourly.get(tomorrow_name, ())
         quietest = find_quietest_hour(historic_today, after_hour=now_local.hour)
-        best_window = find_best_window(historic_today, after_hour=now_local.hour)
+        best_1h = find_best_window(
+            historic_today, after_hour=now_local.hour, window_hours=1
+        )
+        best_2h = find_best_window(
+            historic_today, after_hour=now_local.hour, window_hours=2
+        )
+        best_tomorrow = find_best_window(historic_tomorrow, window_hours=2)
         comparison = compare_to_historic(
             occ.current_percentage, historic_today, now_local.hour
         )
         upcoming_est = upcoming_expected_hours(historic_today, now_local.hour)
         trend = self.coordinator.occupancy_trend
+        historic_cur = next(
+            (h.percentage for h in historic_today if h.hour == now_local.hour), None
+        )
+        if not occ.revealed:
+            data_status = "not_published"
+        elif occ.level == OccupancyLevel.CLOSED:
+            data_status = "closed"
+        elif occ.current_percentage is not None:
+            data_status = "live"
+        else:
+            data_status = "unavailable"
         return {
             "revealed": occ.revealed,
+            "data_status": data_status,
             "level": occ.level.value,
+            "low_limit_percent": occ.low_limit,
+            "normal_limit_percent": occ.normal_limit,
+            "historic_current_hour_percentage": historic_cur,
             "trend": trend.direction.value if trend and trend.established else None,
             "trend_gradient_per_hour": (
                 trend.gradient_per_hour if trend and trend.established else None
@@ -387,8 +410,14 @@ class ClubOccupancyPercentSensor(PlanetFitnessEntity, SensorEntity):
                 if quietest
                 else None
             ),
+            "best_1h_window_today": (
+                {**best_1h, "is_estimate": True} if best_1h else None
+            ),
             "best_window_today": (
-                {**best_window, "is_estimate": True} if best_window else None
+                {**best_2h, "is_estimate": True} if best_2h else None
+            ),
+            "best_window_tomorrow": (
+                {**best_tomorrow, "is_estimate": True} if best_tomorrow else None
             ),
             "upcoming_expected_hourly": upcoming_est,
             "today_hourly": [
@@ -396,8 +425,10 @@ class ClubOccupancyPercentSensor(PlanetFitnessEntity, SensorEntity):
                     "hour": h.hour,
                     "percentage": h.percentage,
                     "current": h.is_current,
+                    "observed": h.observed,
                 }
                 for h in occ.today_hourly
+                if h.observed
             ],
             "historic_days_available": sorted(occ.historic_weekday_hourly.keys()),
         }
@@ -465,6 +496,22 @@ class ClubTodayHoursSensor(_ScheduledHoursEntity):
         )
         windows = hours.today_windows(datetime.now(tz).date())
         return ", ".join(windows) if windows else "closed"
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        snap = self.coordinator.data
+        if not snap:
+            return {}
+        tz = parse_zone(snap.detail.zone_id)
+        hours = build_club_hours(
+            snap.detail.opening_hours, snap.detail.closing_periods
+        )
+        info = hours.special_hours_info(datetime.now(tz).date())
+        return {
+            "special_hours_today": info["is_special"],
+            "special_hours_reason": info["reason"],
+            "typical_windows": info.get("typical_windows"),
+        }
 
 
 class ClubNextHoursChangeSensor(_ScheduledHoursEntity):
