@@ -2,6 +2,11 @@
 
 Todos los cambios relevantes de este proyecto se documentan en este archivo siguiendo [Versionado Semántico](https://semver.org/lang/es/).
 
+## [0.5.1] — Migración automática del almacén de búsquedas (`v1 -> v2`)
+
+### Correcciones
+- **Migración transparente de `watches` desde `0.4.0` (`_WatchStore._async_migrate_func`)**: evita `NotImplementedError` en `homeassistant.helpers.storage` al actualizar instalaciones `0.4.0` que ya tenían un almacén `v1` de búsquedas temporales en disco.
+
 ## [0.5.0] — Vigilancia autónoma persistente en HAOS, reserva automática anticipada y selección determinista sin IA
 
 ### Correcciones críticas (P0 / P1)

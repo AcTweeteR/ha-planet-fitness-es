@@ -1496,3 +1496,48 @@ async def test_api_inflight_availability_coalescing() -> None:
     assert r1.benefit_name == r2.benefit_name == "PF Cuts Hombre"
     # 1 chunk GET + 1 next-available GET = 2 total (NOT 4!)
     assert calls == 2
+
+
+@pytest.mark.asyncio
+async def test_watch_store_v1_to_v2_migration_preserves_040_watches(
+    hass: HomeAssistant,
+) -> None:
+    """Upgrading from 0.4.0 with an existing v1 watches Store must migrate cleanly to v2."""
+    from homeassistant.helpers.storage import Store
+
+    entry_id = "entry-v1-upgrade"
+    v1_store: Store[dict[str, Any]] = Store(hass, 1, f"{DOMAIN}.{entry_id}.watches")
+    future_day = (date.today() + timedelta(days=4)).isoformat()
+    await v1_store.async_save(
+        {
+            "watches": [
+                {
+                    "watch_id": "w040legacy",
+                    "label": "Legacy 0.4.0 watch",
+                    "benefit_id": DEMO_BENEFIT_MEN_ID,
+                    "start_date": future_day,
+                    "end_date": future_day,
+                    "weekdays": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
+                    "time_from": "17:00",
+                    "time_to": "20:00",
+                    "before_next_booking": False,
+                    "expires_at": (datetime.now(UTC) + timedelta(days=5)).isoformat(),
+                    "created_at": datetime.now(UTC).isoformat(),
+                    "notified_keys": [],
+                }
+            ]
+        }
+    )
+
+    wm = WatchManager(
+        hass,
+        entry_id,
+        studio_id=DEMO_STUDIO_ID,
+        studio_name=DEMO_STUDIO_NAME,
+        zone_id="Europe/Madrid",
+    )
+    listed = await wm.async_list()
+    assert len(listed) == 1
+    assert listed[0]["watch_id"] == "w040legacy"
+    assert listed[0]["label"] == "Legacy 0.4.0 watch"
+    await wm.async_remove_storage()
