@@ -7,6 +7,7 @@ import inspect
 import logging
 from collections.abc import Sequence
 from datetime import UTC, date, datetime, timedelta
+from functools import wraps
 from typing import Any
 
 import voluptuous as vol
@@ -1013,6 +1014,106 @@ async def async_register_services(hass: HomeAssistant) -> None:
             "checked_at": summary.checked_at.isoformat(),
         }
 
+    def _journaled(operation):
+        """The caller holds the account lock through preflight, dispatch and settlement."""
+        @wraps(operation)
+        async def run(entry, data, **kwargs):
+            manager = entry.runtime_data.watches
+            watch = data.get("_watch")
+            manager.check_dispatch(watch.watch_id if watch else None)
+            for other in hass.config_entries.async_entries(DOMAIN):
+                if (other is not entry and other.data.get("account_hash") == entry.data.get("account_hash")):
+                    if not getattr(other, "runtime_data", None):
+                        raise ServiceValidationError("Another membership entry is offline")
+                    other.runtime_data.watches.check_dispatch()
+            manager.dispatching = True
+            try:
+                try:
+                    result = await operation(entry, data, **kwargs)
+                except ServiceValidationError as err:
+                    if "_sent" not in data:
+                        raise
+                    raise HomeAssistantError("Write outcome unknown. Check bookings") from err
+                if "_sent" in data:
+                    await manager.async_finish_dispatch(data["_sent"], result)
+                return result
+            finally:
+                manager.dispatching = False
+        return run
+
+    async def _dispatch_gate(entry, data, *, target, kind, title, existing=(), pricing=None):
+        rt = entry.runtime_data
+        watch = data.get("_watch")
+        start, end = target.start.astimezone(UTC), target.end.astimezone(UTC)
+        if target.studio_id != rt.studio_id or end <= start:
+            raise ServiceValidationError("Invalid studio or schedule")
+        if any(b.booking_status != BookingStatus.CANCELED
+               and start < b.end.astimezone(UTC) and b.start.astimezone(UTC) < end
+               for b in existing):
+            raise ServiceValidationError("Existing booking overlaps this time")
+        if pricing and data.get("_pricing", pricing.as_dict()) != pricing.as_dict():
+            raise ServiceValidationError("Pricing or benefit conditions changed")
+        if watch and (pricing is None or pricing.amount != 0):
+            raise ServiceValidationError("Paid watch operations are disabled")
+        def validate():
+            _require_writes_enabled(rt)
+            now = datetime.now(UTC)
+            if (entry.runtime_data is not rt or rt.watches.closing or start <= now
+                    or (pricing and pricing.consumes_contingent and not rt.allow_contingent_booking)):
+                raise ServiceValidationError("Operation no longer authorized")
+            if not watch:
+                return
+            if (watch.expires_at <= now or watch.entry_id != entry.entry_id
+                    or watch.account_hash != entry.data.get("account_hash")
+                    or watch.studio_id != rt.studio_id or not watch.matches_slot(target)
+                    or watch.status != WatchStatus.BOOKING_IN_PROGRESS
+                    or start <= now + timedelta(minutes=watch.min_lead_minutes)
+                    or (watch.service_duration_minutes is not None
+                        and end - start != timedelta(minutes=watch.service_duration_minutes))):
+                raise ServiceValidationError("Watch scope changed")
+            if watch.before_next_booking and not any(
+                b.booking_status == BookingStatus.BOOKED and b.start.astimezone(UTC) > start
+                and b.benefit_id == target.benefit_id for b in existing
+            ):
+                raise ServiceValidationError("No compatible later reservation")
+            ctx = data.get("_context")
+            if ctx:
+                if not ctx.is_open(now) or not ctx.belongs_to(watch):
+                    raise ServiceValidationError("Offer expired or invalid")
+                return
+            auth = watch.pre_authorization
+            if (watch.mode != WatchMode.AUTO_BOOK or auth is None or not auth.benefit_id
+                    or auth != data.get("_authorization") or auth.watch_id != watch.watch_id
+                    or auth.max_bookings != 1 or auth.granted_at > now
+                    or not watch.requester_id or not watch.chat_id):
+                raise ServiceValidationError("Authorization no longer valid")
+            valid, reason = auth.check_valid(
+                now_utc=now, entry_id=entry.entry_id, account_hash=watch.account_hash,
+                studio_id=rt.studio_id, benefit_id=target.benefit_id, pricing=pricing,
+                allow_entry_booking_writes=rt.allow_booking_writes,
+                allow_entry_auto_booking=rt.allow_auto_booking,
+                allow_entry_contingent=rt.allow_contingent_booking,
+                requester_id=watch.requester_id, chat_id=watch.chat_id, slot=target,
+            )
+            if not valid:
+                raise ServiceValidationError(reason)
+        validate()
+        evidence = {
+            "key": f"{kind}:{start.isoformat()}:{end.isoformat()}",
+            "item_type": kind, "title": title, "studio_id": rt.studio_id,
+            "benefit_id": target.benefit_id, "course_id": getattr(target, "course_id", None),
+            "resource_ids": list(getattr(target, "resource_ids", ()) or ()),
+            "start": start.isoformat(), "end": end.isoformat(),
+            "exclude_booking_ids": sorted({b.booking_id for b in existing}
+                | {str(b.numeric_id) for b in existing if b.numeric_id is not None}),
+        }
+        if kind == "CANCEL":
+            evidence.update(booking_id=target.booking_id, numeric_id=target.numeric_id)
+        record = await rt.watches.async_prepare_dispatch(evidence, watch)
+        validate()
+        data["_sent"] = record
+
+    @_journaled
     async def _do_book_appointment(
         entry: PlanetFitnessConfigEntry,
         data: dict[str, Any],
@@ -1077,8 +1178,15 @@ async def async_register_services(hass: HomeAssistant) -> None:
         matching_slots = [
             s
             for s in avail.slots
-            if s.start == req_start and s.end == req_end and s.bookable
+            if s.start.astimezone(UTC) == req_start.astimezone(UTC)
+            and s.end.astimezone(UTC) == req_end.astimezone(UTC)
+            and s.bookable and not s.already_booked and not s.on_waiting_list
+            and s.studio_id == runtime.studio_id and s.benefit_id == benefit_id
         ]
+        if avail.benefit_id != benefit_id or avail.studio_id != runtime.studio_id or avail.usable is not True:
+            raise ServiceValidationError("Service is not available")
+        if expected_resource_ids is None:
+            expected_resource_ids = data.get("_resources")
         if expected_resource_ids is not None:
             exp_sorted = sorted(int(r) for r in expected_resource_ids)
             slot = next(
@@ -1086,6 +1194,8 @@ async def async_register_services(hass: HomeAssistant) -> None:
                 None,
             )
         else:
+            if len(matching_slots) > 1:
+                raise ServiceValidationError("Multiple resources match. Select one exact offer")
             slot = matching_slots[0] if matching_slots else None
         if slot is None:
             if from_auto_book:
@@ -1151,7 +1261,8 @@ async def async_register_services(hass: HomeAssistant) -> None:
                 "candidate_booking_ids": [b.booking_id for b in dup_match.matches],
             }
 
-        # 3. Execute non-retried booking and reconcile with eventual consistency
+        await _dispatch_gate(entry, data, target=slot, kind="APPOINTMENT", title=avail.benefit_name,
+                             existing=existing, pricing=avail.pricing)
         write_err: Exception | None = None
         provider_result: dict[str, Any] | None = None
         try:
@@ -1168,6 +1279,7 @@ async def async_register_services(hass: HomeAssistant) -> None:
         try:
             provider_booking_id = _extract_provider_booking_id(provider_result)
         except ValueError:
+            await runtime.watches.async_note_response(data["_sent"], None, malformed=True)
             return {
                 "outcome": BookingOutcome.UNKNOWN_RESULT.value,
                 "confirmed": False,
@@ -1175,6 +1287,7 @@ async def async_register_services(hass: HomeAssistant) -> None:
                 "reason": "malformed_provider_booking_id",
             }
 
+        await runtime.watches.async_note_response(data["_sent"], provider_booking_id)
         post_match, comm_err, list_complete = await _reconcile_after_write(
             runtime,
             zone_id=zone_id,
@@ -1199,7 +1312,7 @@ async def async_register_services(hass: HomeAssistant) -> None:
 
         if runtime.bookings is not None:
             await runtime.bookings.async_request_refresh()
-        await runtime.cuts.async_request_refresh()
+        runtime.cuts.async_update_listeners()
 
         if post_match.status == "matched" and post_match.booking is not None:
             booking = post_match.booking
@@ -1249,12 +1362,13 @@ async def async_register_services(hass: HomeAssistant) -> None:
             }
 
         return {
-            "outcome": BookingOutcome.REJECTED.value,
+            "outcome": BookingOutcome.UNKNOWN_RESULT.value,
             "confirmed": False,
             "already_booked": False,
-            "reason": str(write_err) if write_err else "not_found_in_bookings",
+            "reason": "write_communication_error" if write_err else "not_yet_visible",
         }
 
+    @_journaled
     async def _do_book_class(
         entry: PlanetFitnessConfigEntry, data: dict[str, Any]
     ) -> dict[str, Any]:
@@ -1401,7 +1515,8 @@ async def async_register_services(hass: HomeAssistant) -> None:
                 "candidate_booking_ids": [b.booking_id for b in dup_match.matches],
             }
 
-        # 3. Execute non-retried class booking and reconcile
+        await _dispatch_gate(entry, data, target=target, kind="COURSE", title=target.name,
+                             existing=existing, pricing=target.pricing)
         write_err: Exception | None = None
         provider_result: dict[str, Any] | None = None
         try:
@@ -1415,6 +1530,7 @@ async def async_register_services(hass: HomeAssistant) -> None:
         try:
             provider_booking_id = _extract_provider_booking_id(provider_result)
         except ValueError:
+            await runtime.watches.async_note_response(data["_sent"], None, malformed=True)
             return {
                 "outcome": BookingOutcome.UNKNOWN_RESULT.value,
                 "confirmed": False,
@@ -1423,6 +1539,7 @@ async def async_register_services(hass: HomeAssistant) -> None:
                 "reason": "malformed_provider_booking_id",
             }
 
+        await runtime.watches.async_note_response(data["_sent"], provider_booking_id)
         post_match, comm_err, list_complete = await _reconcile_after_write(
             runtime,
             zone_id=zone_id,
@@ -1501,13 +1618,14 @@ async def async_register_services(hass: HomeAssistant) -> None:
             }
 
         return {
-            "outcome": BookingOutcome.REJECTED.value,
+            "outcome": BookingOutcome.UNKNOWN_RESULT.value,
             "confirmed": False,
             "already_booked": False,
             "waiting_list": False,
-            "reason": str(write_err) if write_err else "not_found_in_bookings",
+            "reason": "write_communication_error" if write_err else "not_yet_visible",
         }
 
+    @_journaled
     async def _do_cancel_booking(
         entry: PlanetFitnessConfigEntry, data: dict[str, Any]
     ) -> dict[str, Any]:
@@ -1616,7 +1734,7 @@ async def async_register_services(hass: HomeAssistant) -> None:
                 "Cancellation blocked because provider cancellation policy is unknown"
             )
 
-        # 3. Execute non-retried cancellation and verify removal strictly (never false-confirm!)
+        await _dispatch_gate(entry, data, target=target, kind="CANCEL", title=target.title)
         write_err: Exception | None = None
         try:
             await runtime.client.async_cancel_booking(
@@ -1660,7 +1778,7 @@ async def async_register_services(hass: HomeAssistant) -> None:
 
         if runtime.bookings is not None:
             await runtime.bookings.async_request_refresh()
-        await runtime.cuts.async_request_refresh()
+        runtime.cuts.async_update_listeners()
 
         if confirmed_absent_reads >= required_clean_reads:
             return {
@@ -1705,17 +1823,17 @@ async def async_register_services(hass: HomeAssistant) -> None:
 
     async def handle_book_appointment(call: ServiceCall) -> ServiceResponse:
         entry = _resolve_entry(hass, call.data.get("entry_id"))
-        async with _write_lock(entry.entry_id):
+        async with _write_lock(entry.data.get("account_hash") or entry.entry_id):
             return await _do_book_appointment(entry, dict(call.data))
 
     async def handle_book_class(call: ServiceCall) -> ServiceResponse:
         entry = _resolve_entry(hass, call.data.get("entry_id"))
-        async with _write_lock(entry.entry_id):
+        async with _write_lock(entry.data.get("account_hash") or entry.entry_id):
             return await _do_book_class(entry, dict(call.data))
 
     async def handle_cancel_booking(call: ServiceCall) -> ServiceResponse:
         entry = _resolve_entry(hass, call.data.get("entry_id"))
-        async with _write_lock(entry.entry_id):
+        async with _write_lock(entry.data.get("account_hash") or entry.entry_id):
             return await _do_cancel_booking(entry, dict(call.data))
 
     async def handle_prepare_operation(call: ServiceCall) -> ServiceResponse:
@@ -1749,6 +1867,7 @@ async def async_register_services(hass: HomeAssistant) -> None:
                     horizon_days=7,
                     studio_detail=runtime.club.data.detail if runtime.club.data else None,
                     start_day=req_start.date(),
+                    bypass_coalesce=True,
                 )
             except PlanetFitnessError as err:
                 raise HomeAssistantError(f"Error verifying slot: {err}") from err
@@ -1776,6 +1895,8 @@ async def async_register_services(hass: HomeAssistant) -> None:
             cost_str = _format_price_spanish(avail.pricing)
             params = {
                 "club_name": runtime.studio_name,
+                "_resources": list(slot.resource_ids),
+                "_pricing": avail.pricing.as_dict(),
                 "benefit_id": bid,
                 "service_name": avail.benefit_name,
                 "start_datetime": slot.raw_start,
@@ -1835,6 +1956,7 @@ async def async_register_services(hass: HomeAssistant) -> None:
             cost_str = _format_price_spanish(target.pricing)
             params = {
                 "club_name": runtime.studio_name,
+                "_pricing": target.pricing.as_dict(),
                 "course_id": cid,
                 "class_name": target.name,
                 "start_datetime": target.start.isoformat(),
@@ -1926,7 +2048,7 @@ async def async_register_services(hass: HomeAssistant) -> None:
         if not call.data["confirm"]:
             raise ServiceValidationError("confirm=true is required")
 
-        async with _write_lock(entry.entry_id):
+        async with _write_lock(entry.data.get("account_hash") or entry.entry_id):
             pending, err_code = runtime.confirmations.consume(
                 token=call.data["confirmation_token"],
                 requester_id=call.data["requester_id"],
@@ -1951,7 +2073,7 @@ async def async_register_services(hass: HomeAssistant) -> None:
         slot: AppointmentSlot,
     ) -> dict[str, Any]:
         """Lock-protected executor re-verifying pre-auth & master options right before writing."""
-        async with _write_lock(entry.entry_id):
+        async with _write_lock(entry.data.get("account_hash") or entry.entry_id):
             rt = entry.runtime_data
             fresh_watch = await rt.watches.async_get(watch.watch_id)
             if (
@@ -1982,6 +2104,9 @@ async def async_register_services(hass: HomeAssistant) -> None:
                 return await _do_book_appointment(
                     entry,
                     {
+                        "_watch": fresh_watch,
+                        "_pricing": avail.pricing.as_dict(),
+                        "_authorization": fresh_watch.pre_authorization,
                         "club_name": rt.studio_name,
                         "benefit_id": avail.benefit_id,
                         "service_name": avail.benefit_name,
@@ -2378,10 +2503,10 @@ async def async_register_services(hass: HomeAssistant) -> None:
         )
 
         # Acquire write lock FIRST, then re-validate watch, state, and exact context (P0.5!)
-        async with _write_lock(entry.entry_id):
+        async with _write_lock(entry.data.get("account_hash") or entry.entry_id):
             now_utc = datetime.now(UTC)
             fresh_watch = await runtime.watches.async_get(watch.watch_id, now_utc=now_utc)
-            if fresh_watch is None or fresh_watch.is_terminal:
+            if fresh_watch is None or fresh_watch.status != WatchStatus.AWAITING_SELECTION:
                 raise ServiceValidationError("watch_no_longer_active")
             if fresh_watch.pending_booking is not None or fresh_watch.status in (
                 WatchStatus.BOOKING_IN_PROGRESS,
@@ -2402,7 +2527,9 @@ async def async_register_services(hass: HomeAssistant) -> None:
                 ctx = next((c for c in all_ctxs if c.context_id == target_ctx_id), None)
             else:
                 ctx = fresh_watch.selection_context
-            if ctx is None or not ctx.is_open(now_utc):
+            if (ctx is None or not ctx.is_open(now_utc) or not ctx.belongs_to(fresh_watch)
+                    or ctx.account_hash != entry.data.get("account_hash")
+                    or fresh_watch.entry_id != entry.entry_id or fresh_watch.studio_id != runtime.studio_id):
                 raise ServiceValidationError("selection_context_expired_or_missing")
 
             opt = None
@@ -2429,6 +2556,7 @@ async def async_register_services(hass: HomeAssistant) -> None:
                 )
 
             pending_ev = {
+                "phase": "preparing",
                 "entry_id": entry.entry_id,
                 "account_hash": entry.data.get("account_hash"),
                 "studio_id": runtime.studio_id,
@@ -2458,6 +2586,9 @@ async def async_register_services(hass: HomeAssistant) -> None:
                     entry,
                     {
                         "club_name": runtime.studio_name,
+                        "_watch": fresh_watch,
+                        "_context": ctx,
+                        "_pricing": pricing_raw,
                         "benefit_id": opt.benefit_id,
                         "service_name": opt.service_name,
                         "start_datetime": opt.raw_start,
@@ -2468,7 +2599,7 @@ async def async_register_services(hass: HomeAssistant) -> None:
                         "acknowledged_terms": True,
                         "confirm": True,
                     },
-                    expected_resource_ids=opt.resource_ids or None,
+                    expected_resource_ids=opt.resource_ids,
                 )
             except ServiceValidationError as err:
                 err_msg = str(err)
@@ -2582,7 +2713,7 @@ async def async_register_services(hass: HomeAssistant) -> None:
                 runtime.cuts.async_update_listeners()
                 return {
                     "booked": False,
-                    "outcome": BookingOutcome.REJECTED.value,
+                    "outcome": BookingOutcome.UNKNOWN_RESULT.value,
                     "watch_id": fresh_watch.watch_id,
                     "reply_message": f"⚠️ No se pudo confirmar la reserva ({res.get('reason') or res.get('outcome')}).",
                 }
@@ -2612,17 +2743,17 @@ async def async_register_services(hass: HomeAssistant) -> None:
         watch = await entry.runtime_data.watches.async_get(call.data["watch_id"])
         if watch is None:
             raise ServiceValidationError(f"Unknown watch_id: {call.data['watch_id']}")
-        ctx = watch.selection_context
-        if call.data.get("context_id"):
-            cid = str(call.data["context_id"]).strip()
-            ctx = next(
-                (
-                    c
-                    for c in (watch.selection_context, *watch.selection_history)
-                    if c is not None and c.context_id == cid
-                ),
-                None,
-            )
+        if (call.data.get("option_index") is None) == (call.data.get("time_hhmm") is None):
+            raise ServiceValidationError("Provide exactly one selection")
+        candidates = await entry.runtime_data.watches.async_find_open_selections(
+            chat_id=call.data["chat_id"]
+        )
+        contexts = [v.selection_context for v in candidates
+                    if v.watch_id == watch.watch_id and v.selection_context is not None
+                    and ("context_id" not in call.data or v.selection_context.context_id == call.data["context_id"])]
+        if len(contexts) != 1:
+            raise ServiceValidationError("selection_context_expired_or_missing")
+        ctx = contexts[0]
         return await _execute_watch_selection(
             entry,
             watch,
@@ -2655,261 +2786,268 @@ async def async_register_services(hass: HomeAssistant) -> None:
                 "reply_message": None,
             }
 
-        persist_mid = False
-        try:
-            requester_id = str(call.data["requester_id"]).strip()
-            chat_id = str(call.data["chat_id"]).strip()
-            explicit_wid = call.data.get("watch_id")
-            quoted_mid = call.data.get("quoted_message_id")
-            offer_ref = parsed.reference
+        # Consume even an ambiguous reply before acting. Otherwise a delayed
+        # duplicate could resolve to a different list after a decline or expiry.
+        await runtime.watches.async_mark_message_processed(message_id)
+        requester_id = str(call.data["requester_id"]).strip()
+        chat_id = str(call.data["chat_id"]).strip()
+        explicit_wid = call.data.get("watch_id")
+        quoted_mid = call.data.get("quoted_message_id")
+        offer_ref = parsed.reference
 
-            # Always resolve open selection contexts strictly (respecting quote AND offer reference!)
-            candidates = await runtime.watches.async_find_open_selections(
-                chat_id=chat_id,
-                quoted_message_id=quoted_mid,
-                reference=offer_ref,
-            )
-            if explicit_wid:
-                wid_str = str(explicit_wid).strip()
-                if quoted_mid is not None or offer_ref is not None:
-                    # Explicit watch_id NEVER overrides an invalid/foreign quote or reference!
-                    candidates = [w for w in candidates if w.watch_id == wid_str]
-                elif not candidates and parsed.intent in (
-                    "cancel_search",
-                    "pause_search",
-                    "resume_search",
-                ):
-                    w = await runtime.watches.async_get(wid_str)
-                    if (
-                        w is not None
-                        and not w.is_terminal
-                        and w.chat_id
-                        and w.chat_id.strip() == chat_id
+        linked = quoted_mid is not None or offer_ref is not None
+        control = parsed.intent in ("cancel_search", "pause_search", "resume_search")
+        candidates = await runtime.watches.async_find_open_selections(
+            chat_id=chat_id, quoted_message_id=quoted_mid, reference=offer_ref,
+        )
+        if control and not linked:
+            # A paused watch need not have an open selection. Never prefer the
+            # only watch with an offer for a generic control command.
+            candidates = []
+            for item in await runtime.watches.async_list(include_finished=False):
+                if not item.get("chat_id") or str(item["chat_id"]).strip() != chat_id:
+                    continue
+                w = await runtime.watches.async_get(item["watch_id"])
+                if w is None or w.is_terminal:
+                    continue
+                if parsed.intent == "resume_search" and w.status != WatchStatus.PAUSED:
+                    continue
+                if parsed.intent == "pause_search" and w.status == WatchStatus.PAUSED:
+                    continue
+                candidates.append(w)
+        if explicit_wid is not None:
+            candidates = [w for w in candidates if w.watch_id == str(explicit_wid).strip()]
+
+        if not candidates:
+            # An unrelated quote should reach the normal conversation. Report
+            # stale offers only within the authenticated owner's chat.
+            known_quote = False
+            if quoted_mid and quoted_mid.strip():
+                for item in await runtime.watches.async_list(include_finished=True):
+                    if item.get("chat_id") != chat_id or item.get("requester_id") != requester_id:
+                        continue
+                    w = await runtime.watches.async_get(item["watch_id"])
+                    if w and any(
+                        ctx and ctx.message_id == quoted_mid.strip()
+                        for ctx in (w.selection_context, *w.selection_history)
                     ):
-                        candidates = [w]
-                else:
-                    candidates = [w for w in candidates if w.watch_id == wid_str]
-            elif (
-                not candidates
-                and quoted_mid is None
-                and offer_ref is None
-                and parsed.intent in ("cancel_search", "pause_search", "resume_search")
-            ):
-                all_active = await runtime.watches.async_list(include_finished=False)
-                for item in all_active:
-                    if item.get("chat_id") and str(item["chat_id"]).strip() == chat_id:
-                        w = await runtime.watches.async_get(item["watch_id"])
-                        if w is not None:
-                            candidates.append(w)
-
-            if not candidates:
-                return {"handled": False, "action": "no_active_context", "executed": False}
-
-            # Require exact stripped matching requester_id (never let non-owners mutate!)
-            owned = [
-                w
-                for w in candidates
-                if w.requester_id and w.requester_id.strip() == requester_id
-            ]
-            if not owned:
+                        known_quote = True
+                        break
+            if known_quote or offer_ref:
                 return {
                     "handled": True,
-                    "action": "unauthorized_requester",
-                    "executed": False,
-                    "reply_message": None,
-                }
-
-            if len(owned) > 1:
-                labels = "\n".join(
-                    (
-                        f"- [{w.selection_context.reference}] {w.label} "
-                        f"({w.selection_context.options[0].local_date_label} "
-                        f"{w.selection_context.options[0].local_time_label})"
-                        if w.selection_context and w.selection_context.options
-                        else f"- {w.label} ({_format_date_es(w.start_date)} {w.time_from}-{w.time_to})"
-                    )
-                    for w in owned[:5]
-                )
-                return {
-                    "handled": True,
-                    "action": "ambiguous_watch",
+                    "action": "offer_unavailable",
                     "executed": False,
                     "reply_message": (
-                        "Hay varias listas o búsquedas abiertas pendientes de respuesta. "
-                        "Cita el mensaje exacto o responde con la referencia (p. ej. «P1 1»):\n"
-                        f"{labels}"
+                        "La oferta ha caducado o no coincide con una lista activa. "
+                        "No he realizado ninguna reserva. Elige una oferta vigente."
                     ),
                 }
+            return {"handled": False, "action": "no_active_context", "executed": False}
 
-            watch = owned[0]
-            persist_mid = True
+        # Require exact stripped matching requester_id (never let non-owners mutate!)
+        owned = [
+            w
+            for w in candidates
+            if w.requester_id and w.requester_id.strip() == requester_id
+        ]
+        if not owned:
+            return {
+                "handled": True,
+                "action": "unauthorized_requester",
+                "executed": False,
+                "reply_message": None,
+            }
 
-            if parsed.intent == "cancel_search":
-                try:
-                    await runtime.watches.async_cancel(watch.watch_id)
-                except ValueError as err:
-                    return {
-                        "handled": True,
-                        "action": "cancel_rejected",
-                        "watch_id": watch.watch_id,
-                        "executed": False,
-                        "reply_message": f"⚠️ No se puede cancelar ahora: {err}",
-                    }
-                runtime.cuts.refresh_adaptive_interval()
-                runtime.cuts.async_update_listeners()
-                return {
-                    "handled": True,
-                    "action": "watch_canceled",
-                    "watch_id": watch.watch_id,
-                    "executed": True,
-                    "reply_message": (
-                        f"🛑 He cancelado la búsqueda «{watch.label}». "
-                        "No se ha modificado ninguna reserva real."
-                    ),
-                }
-            if parsed.intent == "pause_search":
-                try:
-                    await runtime.watches.async_pause(watch.watch_id)
-                except ValueError as err:
-                    return {
-                        "handled": True,
-                        "action": "pause_rejected",
-                        "watch_id": watch.watch_id,
-                        "executed": False,
-                        "reply_message": f"⚠️ No se puede pausar ahora: {err}",
-                    }
-                runtime.cuts.refresh_adaptive_interval()
-                runtime.cuts.async_update_listeners()
-                return {
-                    "handled": True,
-                    "action": "watch_paused",
-                    "watch_id": watch.watch_id,
-                    "executed": True,
-                    "reply_message": f"⏸️ He pausado la búsqueda «{watch.label}».",
-                }
-            if parsed.intent == "resume_search":
-                try:
-                    await runtime.watches.async_resume(watch.watch_id)
-                except ValueError as err:
-                    return {
-                        "handled": True,
-                        "action": "resume_rejected",
-                        "watch_id": watch.watch_id,
-                        "executed": False,
-                        "reply_message": f"⚠️ No se puede reanudar la búsqueda: {err}",
-                    }
-                await runtime.cuts.async_trigger_watch_check_if_stale()
-                return {
-                    "handled": True,
-                    "action": "watch_resumed",
-                    "watch_id": watch.watch_id,
-                    "executed": True,
-                    "reply_message": f"▶️ He reanudado la búsqueda «{watch.label}».",
-                }
-            if parsed.intent == "decline_continue":
-                ctx_id = watch.selection_context.context_id if watch.selection_context else None
-                await runtime.watches.async_mark_selection_declined(
-                    watch.watch_id, context_id=ctx_id
+        if len(owned) > 1:
+            labels = "\n".join(
+                (
+                    f"- [{w.selection_context.reference}] {w.label} "
+                    f"({w.selection_context.options[0].local_date_label} "
+                    f"{w.selection_context.options[0].local_time_label})"
+                    if w.selection_context and w.selection_context.options
+                    else f"- {w.label} ({_format_date_es(w.start_date)} {w.time_from}-{w.time_to})"
                 )
-                runtime.cuts.async_update_listeners()
+                for w in owned[:5]
+            )
+            return {
+                "handled": True,
+                "action": "ambiguous_watch",
+                "executed": False,
+                "reply_message": (
+                    "Hay varias listas o búsquedas abiertas pendientes de respuesta. "
+                    "Cita el mensaje exacto o responde con la referencia (p. ej. «P1 1»):\n"
+                    f"{labels}"
+                ),
+            }
+
+        watch = owned[0]
+
+        if parsed.intent == "cancel_search":
+            try:
+                await runtime.watches.async_cancel(watch.watch_id)
+            except ValueError as err:
                 return {
                     "handled": True,
-                    "action": "selection_declined",
+                    "action": "cancel_rejected",
                     "watch_id": watch.watch_id,
-                    "executed": True,
-                    "reply_message": (
-                        f"👍 Descartadas las opciones actuales. Sigo vigilando «{watch.label}»."
-                    ),
+                    "executed": False,
+                    "reply_message": f"⚠️ No se puede cancelar ahora: {err}",
                 }
+            runtime.cuts.refresh_adaptive_interval()
+            runtime.cuts.async_update_listeners()
+            return {
+                "handled": True,
+                "action": "watch_canceled",
+                "watch_id": watch.watch_id,
+                "executed": True,
+                "reply_message": (
+                    f"🛑 He cancelado la búsqueda «{watch.label}». "
+                    "No se ha modificado ninguna reserva real."
+                ),
+            }
+        if parsed.intent == "pause_search":
+            try:
+                await runtime.watches.async_pause(watch.watch_id)
+            except ValueError as err:
+                return {
+                    "handled": True,
+                    "action": "pause_rejected",
+                    "watch_id": watch.watch_id,
+                    "executed": False,
+                    "reply_message": f"⚠️ No se puede pausar ahora: {err}",
+                }
+            runtime.cuts.refresh_adaptive_interval()
+            runtime.cuts.async_update_listeners()
+            return {
+                "handled": True,
+                "action": "watch_paused",
+                "watch_id": watch.watch_id,
+                "executed": True,
+                "reply_message": f"⏸️ He pausado la búsqueda «{watch.label}».",
+            }
+        if parsed.intent == "resume_search":
+            try:
+                await runtime.watches.async_resume(watch.watch_id)
+            except ValueError as err:
+                return {
+                    "handled": True,
+                    "action": "resume_rejected",
+                    "watch_id": watch.watch_id,
+                    "executed": False,
+                    "reply_message": f"⚠️ No se puede reanudar la búsqueda: {err}",
+                }
+            await runtime.cuts.async_trigger_watch_check_if_stale()
+            return {
+                "handled": True,
+                "action": "watch_resumed",
+                "watch_id": watch.watch_id,
+                "executed": True,
+                "reply_message": f"▶️ He reanudado la búsqueda «{watch.label}».",
+            }
+        if parsed.intent == "decline_continue":
+            ctx_id = watch.selection_context.context_id if watch.selection_context else None
+            await runtime.watches.async_mark_selection_declined(
+                watch.watch_id, context_id=ctx_id
+            )
+            runtime.cuts.async_update_listeners()
+            return {
+                "handled": True,
+                "action": "selection_declined",
+                "watch_id": watch.watch_id,
+                "executed": True,
+                "reply_message": (
+                    f"👍 Descartadas las opciones actuales. Sigo vigilando «{watch.label}»."
+                ),
+            }
 
-            ctx = watch.selection_context
-            now_utc = datetime.now(UTC)
-            if ctx is None or not ctx.is_open(now_utc):
-                persist_mid = False
-                return {"handled": False, "action": "no_selection_options", "executed": False}
+        ctx = watch.selection_context
+        now_utc = datetime.now(UTC)
+        if ctx is None or not ctx.is_open(now_utc):
+            return {"handled": False, "action": "no_selection_options", "executed": False}
 
-            chosen_idx: int | None = None
-            chosen_hhmm: str | None = None
-            if parsed.intent == "confirm_single":
-                if len(ctx.options) == 1:
-                    chosen_idx = ctx.options[0].index
-                else:
-                    persist_mid = False
-                    return {
-                        "handled": True,
-                        "action": "clarification_required",
-                        "watch_id": watch.watch_id,
-                        "executed": False,
-                        "reply_message": (
-                            f"Hay {len(ctx.options)} citas disponibles. "
-                            "Indícame el número (1, 2...) o la hora exacta que prefieres."
-                        ),
-                    }
-            elif parsed.intent == "select_first":
+        chosen_idx: int | None = None
+        chosen_hhmm: str | None = None
+        if parsed.intent == "confirm_single":
+            if len(ctx.options) == 1:
                 chosen_idx = ctx.options[0].index
-            elif parsed.intent == "select_last":
-                chosen_idx = ctx.options[-1].index
+            else:
+                return {
+                    "handled": True,
+                    "action": "clarification_required",
+                    "watch_id": watch.watch_id,
+                    "executed": False,
+                    "reply_message": (
+                        f"Hay {len(ctx.options)} citas disponibles. "
+                        "Indícame el número (1, 2...) o la hora exacta que prefieres."
+                    ),
+                }
+        else:
+            matches = []
+            if parsed.intent in ("select_first", "select_last"):
+                first = parsed.intent == "select_first"
+                if "mas " in parsed.raw_normalized:
+                    # Preference order and chronological order can differ.
+                    instants = [datetime.fromisoformat(o.start) for o in ctx.options]
+                    target = (min if first else max)(instants)
+                    matches = [o for o in ctx.options if datetime.fromisoformat(o.start) == target]
+                else:
+                    chosen_idx = ctx.options[0 if first else -1].index
             elif parsed.intent == "select_index":
                 chosen_idx = parsed.index
             elif parsed.intent == "select_time":
                 assert parsed.time_hhmm is not None
-                time_matches = ctx.options_matching_hhmm(
-                    parsed.time_hhmm, parsed.alternative_time
-                )
-                if len(time_matches) > 1:
-                    persist_mid = False
-                    opts_desc = "\n".join(
-                        f"- {o.index}. {o.local_date_label} · {o.local_time_label} ({o.service_name})"
-                        for o in time_matches
-                    )
-                    return {
-                        "handled": True,
-                        "action": "clarification_required",
-                        "watch_id": watch.watch_id,
-                        "executed": False,
-                        "reply_message": (
-                            f"Tengo {len(time_matches)} citas a las {parsed.time_hhmm}. "
-                            f"Indícame cuál prefieres por número:\n{opts_desc}"
-                        ),
-                    }
-                if len(time_matches) == 1:
-                    chosen_idx = time_matches[0].index
-                else:
+                matches = ctx.options_matching_hhmm(parsed.time_hhmm, parsed.alternative_time)
+                if not matches:
                     chosen_hhmm = parsed.time_hhmm
 
-            try:
-                sel_res = await _execute_watch_selection(
-                    entry,
-                    watch,
-                    requester_id=requester_id,
-                    chat_id=chat_id,
-                    selection_context=ctx,
-                    option_index=chosen_idx,
-                    time_hhmm=chosen_hhmm,
-                    alternative_time=parsed.alternative_time,
-                    acknowledged_contingent=bool(
-                        call.data.get("acknowledged_contingent", False)
-                    ),
+            if len(matches) > 1:
+                opts_desc = "\n".join(
+                    f"- {o.index}. {o.local_date_label} · {o.local_time_label} ({o.service_name})"
+                    for o in matches
                 )
-            except ServiceValidationError as err:
                 return {
                     "handled": True,
-                    "action": "selection_rejected",
+                    "action": "clarification_required",
                     "watch_id": watch.watch_id,
                     "executed": False,
-                    "reason": str(err),
-                    "reply_message": f"⚠️ No se pudo ejecutar la selección: {err}",
+                    "reply_message": (
+                        f"Hay {len(matches)} citas que coinciden. "
+                        f"Indícame la referencia {ctx.reference} y el número que prefieres:\n{opts_desc}"
+                    ),
                 }
+            if matches:
+                chosen_idx = matches[0].index
+
+        try:
+            sel_res = await _execute_watch_selection(
+                entry,
+                watch,
+                requester_id=requester_id,
+                chat_id=chat_id,
+                selection_context=ctx,
+                option_index=chosen_idx,
+                time_hhmm=chosen_hhmm,
+                alternative_time=parsed.alternative_time,
+                acknowledged_contingent=bool(
+                    call.data.get("acknowledged_contingent", False)
+                ),
+            )
+        except ServiceValidationError as err:
             return {
                 "handled": True,
-                "action": "slot_selected",
-                "executed": bool(sel_res.get("booked")),
-                **sel_res,
+                "action": "selection_rejected",
+                "watch_id": watch.watch_id,
+                "executed": False,
+                "reason": str(err),
+                "reply_message": "No he podido reservar esa opción. Comprueba la oferta y los permisos.",
             }
-        finally:
-            await runtime.watches.async_release_message_id(
-                message_id, persist=persist_mid
-            )
+        return {
+            "handled": True,
+            "action": "slot_selected",
+            "executed": bool(sel_res.get("booked")),
+            **sel_res,
+        }
 
     _bind_auto_book_callbacks()
     if already_registered:

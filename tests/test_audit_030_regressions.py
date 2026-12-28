@@ -296,6 +296,17 @@ def test_pricing_parser_and_decimal_validation() -> None:
                 "priceAndTaxInformation": None,
             }
         ).classification
+        == CostClassification.UNKNOWN
+    )
+    assert (
+        _parse_pricing_info(
+            {
+                "state": "MEMBER_ONLY",
+                "usable": True,
+                "money": {"amount": 0, "currency": "EUR"},
+                "consumesContingent": False,
+            }
+        ).classification
         == CostClassification.INCLUDED_IN_MEMBERSHIP
     )
     paid = _parse_pricing_info({"money": {"amount": "12.50", "currency": "EUR"}})

@@ -15,12 +15,18 @@ from custom_components.planet_fitness_es.const import (
     SERVICE_HANDLE_REPLY,
     SERVICE_SELECT_WATCH_SLOT,
 )
-from custom_components.planet_fitness_es.models import WatchMode
+from custom_components.planet_fitness_es.models import (
+    NotificationStatus,
+    SelectionPreference,
+    WatchMode,
+    WatchStatus,
+)
 from custom_components.planet_fitness_es.reply_parser import parse_user_reply
 from custom_components.planet_fitness_es.watches import WatchManager
 
 from .conftest import (
     DEMO_BENEFIT_MEN_ID,
+    DEMO_BENEFIT_WOMEN_ID,
     DEMO_STUDIO_ID,
     DEMO_STUDIO_NAME,
     build_mock_client,
@@ -223,3 +229,210 @@ async def test_a02_no_implicit_direct_confirmation(chat, hass):
             blocking=True, return_response=True,
         )
     client.async_book_single_appointment.assert_not_awaited()
+
+
+async def test_ambiguous_replay_never_becomes_a_choice(chat):
+    w, _, offer, reply, client = chat
+    first = _slot_at(w.start_date, "17:00", "17:20")
+    second = _slot_at(w.start_date, "17:20", "17:40")
+    original = await offer(first)
+    await offer(first, second)
+    assert (await reply("1"))["action"] == "ambiguous_watch"
+    assert (await reply(f"{original.reference} ninguna", message_id="dismiss"))["executed"]
+    assert (await reply("1"))["action"] == "duplicate_ignored"
+    client.async_book_single_appointment.assert_not_awaited()
+
+
+@pytest.mark.parametrize("hour", ["", "17", "17:", "17:0", "17:00-17:20"])
+async def test_time_requires_whole_local_minute(chat, hour):
+    w, _, offer, _, _ = chat
+    ctx = await offer(_slot_at(w.start_date, "17:00", "17:20"))
+    assert ctx.option_by_hhmm(hour) is None
+
+
+@pytest.mark.parametrize("field", ["watch_id", "requester_id", "account_hash", "chat_id"])
+async def test_mismatched_offer_binding_rejected(offers, field):
+    manager, w, now = offers
+    ctx = w.selection_history[0]
+    setattr(ctx, field, "" if field in ("account_hash", "chat_id") else "someone-else")
+    assert not await manager.async_find_open_selections(
+        chat_id="Chat", quoted_message_id="A", now_utc=now
+    )
+
+
+async def test_partial_storage_cannot_silently_collapse_to_single_offer(chat):
+    w, _, offer, _, _ = chat
+    ctx = await offer(_slot_at(w.start_date, "16:40", "17:00"), _slot_at(w.start_date, "17:00", "17:20"))
+    raw = ctx.as_dict()
+    del raw["options"][0]["start"]
+    assert type(ctx).from_storage(raw) is None
+
+
+@pytest.mark.parametrize("phrase", ["La más temprana.", "La más tarde."])
+async def test_earliest_latest_tie_requires_clarification(chat, phrase):
+    w, _, offer, reply, client = chat
+    slot = _slot_at(w.start_date, "17:00", "17:20")
+    await offer(slot, replace(slot, resource_ids=(202,)))
+    assert (await reply(phrase))["action"] == "clarification_required"
+    client.async_book_single_appointment.assert_not_awaited()
+
+
+async def test_expired_quote_requests_a_new_choice(chat):
+    w, manager, offer, reply, client = chat
+    ctx = await offer(_slot_at(w.start_date, "17:00", "17:20"))
+    assert await manager.async_attach_message_id(w.watch_id, "A")
+    ctx.expires_at = datetime.now(UTC)
+    result = await reply("1", quoted_message_id="A")
+    assert result["handled"] and "caduc" in result["reply_message"].lower()
+    client.async_book_single_appointment.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("key", "changed"),
+    [("slot_key", "different"), ("resource_ids", [404]), ("local_time_label", "07:00-07:20"),
+     ("raw_start", "2027-01-02T00:00:00+01:00"), ("local_date_label", "ayer")],
+)
+async def test_corrupt_display_and_identity(offers, key, changed):
+    manager, w, now = offers
+    setattr(w.selection_history[0].options[0], key, changed)
+    assert not await manager.async_find_open_selections(
+        chat_id="Chat", quoted_message_id="A", now_utc=now
+    )
+
+
+@pytest.mark.parametrize("text", ["Más tarde", "más pronto", "pausa", "cancela", "espera"])
+def test_short_everyday_phrases_do_not_take_action(text):
+    assert parse_user_reply(text).intent == "unknown"
+
+
+@pytest.mark.parametrize(
+    ("phrase", "expected"),
+    [("La primera", "17:20"), ("La más temprana", "17:00"),
+     ("La última", "17:00"), ("La más tarde", "17:20")],
+)
+async def test_reverse_presentation_order(chat, phrase, expected):
+    w, _, offer, reply, client = chat
+    w.preference = SelectionPreference.LATEST
+    await offer(_slot_at(w.start_date, "17:00", "17:20"), _slot_at(w.start_date, "17:20", "17:40"))
+    await reply(phrase)
+    args = client.async_book_single_appointment.await_args.kwargs
+    assert datetime.fromisoformat(args["start_datetime"]).strftime("%H:%M") == expected
+
+
+async def test_simultaneous_control_and_selection(chat):
+    w, manager, offer, reply, client = chat
+    await offer(_slot_at(w.start_date, "17:00", "17:20"))
+    paused = await manager.async_create(
+        label="Demo B", benefit_id=DEMO_BENEFIT_MEN_ID, start_date=w.start_date, end_date=w.end_date,
+        mode=WatchMode.NOTIFY_AND_SELECT, requester_id="Owner", chat_id="Chat",
+    )
+    await manager.async_pause(paused.watch_id)
+    result = await reply("Reanuda la búsqueda")
+    assert result["watch_id"] == paused.watch_id
+    client.async_book_single_appointment.assert_not_awaited()
+
+@pytest.mark.parametrize("status", [
+    WatchStatus.UNKNOWN_RESULT, WatchStatus.BOOKING_IN_PROGRESS, WatchStatus.ACTION_REQUIRED,
+])
+async def test_decline_cannot_replace_booking_state(offers, status):
+    manager, w, now = offers
+    await manager.async_set_status(w.watch_id, status, pending_booking={"phase": "dispatch"})
+    await manager.async_mark_selection_declined(w.watch_id, now_utc=now)
+    assert w.status == status
+    assert w.pending_booking == {"phase": "dispatch"}
+
+
+async def test_mixed_services_and_expiry_of_informational_offers(hass):
+    day = date.today() + timedelta(days=2)
+    manager = WatchManager(
+        hass, "entry", studio_id=DEMO_STUDIO_ID, studio_name=DEMO_STUDIO_NAME, account_hash="demo",
+    )
+    await manager.async_create(
+        label="Demo", benefit_id=None, start_date=day, end_date=day,
+        mode=WatchMode.NOTIFY_ONLY, requester_id="Owner", chat_id="Chat",
+    )
+    now = datetime.now(UTC)
+    a = _slot_at(day, "16:40", "17:00")
+    b = replace(_slot_at(day, "17:20", "17:40"), benefit_id=DEMO_BENEFIT_WOMEN_ID)
+    await manager.async_evaluate(
+        {a.benefit_id: make_availability(slots=(a,)),
+         b.benefit_id: make_availability(slots=(b,), benefit_id=b.benefit_id, benefit_name="Demo B", cost_amount=15.0)},
+        now_local=now.astimezone(TZ_MADRID), now_utc=now,
+        club_name=DEMO_STUDIO_NAME, entry_id="entry",
+    )
+    [message] = await manager.async_list_notifications(now_utc=now)
+    assert message["status"] == NotificationStatus.PENDING
+    assert "Demo B" in message["message_text"]
+    assert "15.00 EUR" in message["message_text"]
+    [later] = await manager.async_list_notifications(now_utc=now+timedelta(hours=1))
+    assert later["status"] == NotificationStatus.EXPIRED
+
+
+@pytest.mark.parametrize("change", ["cancel", "pause", "vanish"])
+async def test_obsolete_pending_notifications(offers, change):
+    manager, w, now = offers
+    if change == "cancel":
+        await manager.async_cancel(w.watch_id)
+    elif change == "pause":
+        await manager.async_pause(w.watch_id)
+    else:
+        await manager.async_evaluate(
+            {DEMO_BENEFIT_MEN_ID: make_availability(slots=())},
+            now_local=now.astimezone(TZ_MADRID), now_utc=now,
+            club_name=DEMO_STUDIO_NAME, entry_id="entry",
+        )
+    assert not await manager.async_list_notifications(status=NotificationStatus.PENDING, now_utc=now)
+
+
+async def test_acceptance_cannot_be_undone_or_rebound(offers):
+    manager, _, now = offers
+    _, record = await manager.async_list_notifications(now_utc=now)
+    nid = record["notification_id"]
+    await manager.async_acknowledge_notification(
+        nid, status=NotificationStatus.ACCEPTED_BY_BRIDGE, bridge_message_id="B", now_utc=now
+    )
+    retry = await manager.async_acknowledge_notification(
+        nid, status=NotificationStatus.FAILED, bridge_message_id="C", now_utc=now
+    )
+    assert retry["status"] == NotificationStatus.ACCEPTED_BY_BRIDGE
+    assert retry["bridge_message_id"] == "B"
+
+@pytest.mark.parametrize("extra", [
+    {}, {"context_id": ""}, {"context_id": "unrecognized"},
+    {"time_hhmm": "17:20"}, {"requester_id": "other"},
+])
+async def test_direct_service_never_falls_back_to_latest(chat, hass, extra):
+    w, _, offer, _, client = chat
+    first = _slot_at(w.start_date, "17:00", "17:20")
+    second = _slot_at(w.start_date, "17:20", "17:40")
+    await offer(first)
+    await offer(first, second)
+    with pytest.raises(ServiceValidationError):
+        await hass.services.async_call(
+            DOMAIN, SERVICE_SELECT_WATCH_SLOT,
+            {"watch_id": w.watch_id, "requester_id": "Owner", "chat_id": "Chat", "option_index": 1,
+             "confirm": True, **extra},
+            blocking=True, return_response=True,
+        )
+    client.async_book_single_appointment.assert_not_awaited()
+
+
+async def test_distinct_replies_share_one_dispatch(chat):
+    w, _, offer, reply, client = chat
+    await offer(_slot_at(w.start_date, "17:00", "17:20"), _slot_at(w.start_date, "17:20", "17:40"))
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def stalled(**_kwargs):
+        entered.set()
+        await release.wait()
+        return {}
+
+    client.async_book_single_appointment.side_effect = stalled
+    first = asyncio.create_task(reply("1", message_id="choice-1"))
+    await asyncio.wait_for(entered.wait(), 3)
+    second = asyncio.create_task(reply("2", message_id="choice-2"))
+    release.set()
+    await asyncio.gather(first, second)
+    client.async_book_single_appointment.assert_awaited_once()
+    assert w.pending_booking is not None

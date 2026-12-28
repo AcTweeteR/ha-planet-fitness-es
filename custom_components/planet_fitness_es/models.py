@@ -327,15 +327,22 @@ class PricingInfo:
     @property
     def is_bookable_cost_known(self) -> bool:
         """Return True only when pricing is definitively known for automated booking."""
+        if (
+            self.amount is None
+            or not self.amount.is_finite()
+            or self.amount < 0
+            or (self.currency is not None and parse_currency(self.currency) != self.currency)
+        ):
+            return False
         if self.classification in (
             CostClassification.FREE,
             CostClassification.INCLUDED_IN_MEMBERSHIP,
         ):
             return self.amount == Decimal(0)
         if self.classification == CostClassification.PAID:
-            return self.amount is not None and self.currency is not None
+            return self.amount > 0 and self.currency is not None
         if self.classification == CostClassification.CONTINGENT_REQUIRED:
-            return self.amount is not None and self.currency is not None
+            return self.consumes_contingent is True and self.currency is not None
         return False
 
     @property

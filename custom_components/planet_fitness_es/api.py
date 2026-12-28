@@ -172,7 +172,7 @@ _KNOWN_CANCELATION_TYPES: frozenset[str] = (
 )
 
 _FREE_BOOKING_STATES: frozenset[str] = frozenset({"FREE", "NO_CHARGE"})
-# Verified against live Planet Fitness España PF Cuts Hombre/Mujer member payloads
+# MEMBER_ONLY describes eligibility, never the price or remaining allowance.
 _INCLUDED_BOOKING_STATES: frozenset[str] = frozenset({"MEMBER_ONLY"})
 _CONTINGENT_BOOKING_STATES: frozenset[str] = frozenset(
     {"CONTINGENT", "CREDIT", "VOUCHER", "PASS", "REQUIRES_CONTINGENT"}
@@ -265,6 +265,17 @@ def _parse_pricing_info(
     if state in _CONTINGENT_BOOKING_STATES:
         consumes_contingent = True
 
+    if (
+        (booking_option_type is not None and booking_option_type != "USAGE_REQUIRES_CONTINGENT")
+        or ("usable" in booking_info and usable is not True)
+        or (consumes_contingent and booking_info.get("consumesContingent") is False)
+        or (state in _INCLUDED_BOOKING_STATES and (
+            usable is not True
+            or (not consumes_contingent and booking_info.get("consumesContingent") is not False)
+        ))
+    ):
+        return PricingInfo(consumes_contingent=consumes_contingent)
+
     money_amount, money_currency, has_money = _extract_money_pair(
         booking_info.get("money")
     )
@@ -335,13 +346,6 @@ def _parse_pricing_info(
             currency=None,
             consumes_contingent=consumes_contingent,
         )
-    if usable is True and state in _INCLUDED_BOOKING_STATES:
-        return PricingInfo(
-            classification=CostClassification.INCLUDED_IN_MEMBERSHIP,
-            amount=Decimal("0.00"),
-            currency=None,
-            consumes_contingent=consumes_contingent,
-        )
     if usable is True and state in _CONTINGENT_BOOKING_STATES:
         return PricingInfo(
             classification=CostClassification.CONTINGENT_REQUIRED,
@@ -356,18 +360,66 @@ def _parse_pricing_info(
     )
 
 
+def _positive_id(value: Any) -> int:
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        value = int(value)
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError("Invalid numeric identifier")
+    return value
+
+
+def _consistent_id(*values: Any) -> int | None:
+    ids = {_positive_id(value) for value in values if value is not None}
+    if len(ids) > 1:
+        raise ValueError("Contradictory identifiers")
+    return next(iter(ids), None)
+
+
+def _booking_identifiers(item: dict[str, Any]) -> tuple[str, int | None]:
+    """Accept an opaque booking identifier and/or a consistent numeric alias."""
+    numeric_id = _consistent_id(item.get("id"), item.get("calendarItemId"))
+    opaque_id: str | None = None
+    for key in ("uuid", "bookingId"):
+        raw = item.get(key)
+        if raw is None:
+            continue
+        if isinstance(raw, int) or (isinstance(raw, str) and raw.isdecimal()):
+            numeric_id = _consistent_id(numeric_id, raw)
+        elif (
+            isinstance(raw, str)
+            and raw.isascii()
+            and raw.replace("-", "").replace("_", "").isalnum()
+            and opaque_id in (None, raw)
+        ):
+            opaque_id = raw
+        else:
+            raise ValueError("Invalid booking identifier")
+    if opaque_id is None and numeric_id is None:
+        raise ValueError("Missing booking identifier")
+    return opaque_id or str(numeric_id), numeric_id
+
+
 def _extract_resource_ids(entry: dict[str, Any]) -> tuple[int, ...]:
-    ids: list[int] = [
-        int(loc["id"])
-        for loc in entry.get("locations") or []
-        if isinstance(loc, dict) and loc.get("id") is not None
-    ]
-    ids.extend(
-        int(emp["id"])
-        for emp in entry.get("employees") or []
-        if isinstance(emp, dict) and emp.get("id") is not None
-    )
-    return tuple(sorted(set(ids)))
+    ids: set[int] = set()
+    for key in ("locations", "employees"):
+        resources = entry.get(key)
+        if resources is None:
+            continue
+        if not isinstance(resources, list):
+            raise ValueError("Malformed resource list")
+        for resource in resources:
+            if not isinstance(resource, dict):
+                raise ValueError("Malformed resource")
+            ids.add(_positive_id(resource.get("id")))
+    raw = entry.get("resourceIds")
+    if raw is not None:
+        if not isinstance(raw, list):
+            raise ValueError("Malformed resource IDs")
+        supplied = {_positive_id(value) for value in raw}
+        if ids and ids != supplied:
+            raise ValueError("Contradictory resource IDs")
+        ids = supplied
+    return tuple(sorted(ids))
 
 
 class PlanetFitnessClient:
@@ -381,6 +433,7 @@ class PlanetFitnessClient:
         base_url: str = PORTAL_BASE_URL,
         *,
         owns_session: bool = False,
+        expected_account_hash: str | None = None,
     ) -> None:
         _ensure_official_url(base_url)
         self._session = session
@@ -390,6 +443,9 @@ class PlanetFitnessClient:
         self._password = password
         self._semaphore = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
         self._auth_lock = asyncio.Lock()
+        self._account_lock = asyncio.Lock()
+        self._expected_account_hash = expected_account_hash
+        self._verified_generation: int | None = None
         self._auth_generation: int = 0
         self._whitelabel: WhitelabelConfig | None = None
         self._authenticated_until: datetime | None = None
@@ -536,7 +592,8 @@ class PlanetFitnessClient:
                 async with self._semaphore:
                     self.request_count += 1
                     async with self._session.post(
-                        url, json=payload, headers=headers, timeout=timeout
+                        url, json=payload, headers=headers, timeout=timeout,
+                        allow_redirects=False,
                     ) as resp:
                         if resp.status == 401:
                             raise PlanetFitnessAuthError(
@@ -584,6 +641,38 @@ class PlanetFitnessClient:
             self._auth_generation += 1
             self._authenticated_until = now + timedelta(hours=SESSION_TTL_HOURS)
 
+    def _identity_hash(self, info: Any) -> str:
+        # Membership must be witnessed by the provider, never inferred from login text.
+        if not isinstance(info, dict):
+            raise PlanetFitnessAuthError("Missing authenticated member profile")
+        has_id = info.get("id") is not None
+        raw = info.get("id" if has_id else "uuid")
+        valid_string = (
+            isinstance(raw, str) and 0 < len(raw) <= 256
+            and raw.isascii() and raw.replace("-", "").replace("_", "").isalnum()
+            and not raw.startswith("-") and (not raw.isdecimal() or int(raw) > 0)
+        )
+        valid_integer = has_id and isinstance(raw, int) and not isinstance(raw, bool) and raw > 0
+        if not (valid_string or valid_integer):
+            raise PlanetFitnessAuthError("Invalid authenticated member identity")
+        identity = f"uid:{raw}" if has_id else f"uuid:{raw}"
+        tenant = self._whitelabel.tenant_name if self._whitelabel else DEFAULT_TENANT
+        return opaque_hash(f"{tenant}:{identity}")
+
+    async def _verify_session_account(self) -> None:
+        """Share one account verification across callers of the same login."""
+        async with self._account_lock:
+            if not self._expected_account_hash:
+                raise PlanetFitnessAuthError("Missing account binding; reauthenticate")
+            generation = self._auth_generation
+            if generation == self._verified_generation:
+                return
+            info = await self._request_json("GET", "/v1/me/info", require_auth=True)
+            actual = self._identity_hash(info)
+            if generation != self._auth_generation or actual != self._expected_account_hash:
+                raise PlanetFitnessAuthError("Member identity could not be verified")
+            self._verified_generation = generation
+
     async def _request_json(
         self,
         method: str,
@@ -611,7 +700,12 @@ class PlanetFitnessClient:
         max_attempts = 1 if (is_write or not allow_retry) else MAX_READ_RETRIES
         reauth_attempted = False
 
+        check_account = (
+            require_auth and path != "/v1/me/info" and self._expected_account_hash is not None
+        )
         for attempt in range(max_attempts):
+            if check_account:
+                await self._verify_session_account()
             auth_gen_before = self._auth_generation
             headers = (
                 self._base_headers()
@@ -630,8 +724,9 @@ class PlanetFitnessClient:
                 "params": params,
                 "json": json_body,
                 "headers": headers,
-                "cookies": self._cookies or None,
+                "cookies": self._cookies.copy() or None,
                 "timeout": timeout,
+                "allow_redirects": False,
             }
             if is_write:
                 dispatched = False
@@ -645,13 +740,17 @@ class PlanetFitnessClient:
                     dispatched = True
                     return await handler(req)
 
-                req_kwargs["allow_redirects"] = False
                 req_kwargs["middlewares"] = (_one_shot_write_guard,)
 
             needs_reauth = False
             retry_sleep: float | None = None
             try:
                 async with self._semaphore:
+                    if check_account and (
+                        auth_gen_before != self._auth_generation
+                        or self._authenticated_until is None
+                    ):
+                        raise PlanetFitnessAuthError("Session changed before dispatch")
                     self.request_count += 1
                     async with self._session.request(
                         method, url, **req_kwargs
@@ -659,19 +758,17 @@ class PlanetFitnessClient:
                         for name, morsel in resp.cookies.items():
                             self._cookies[name] = morsel.value
 
-                        if is_write and 300 <= resp.status < 400:
-                            raise PlanetFitnessError(
-                                f"Refusing redirect HTTP {resp.status} on write {method} {path}"
-                            )
+                        if 300 <= resp.status < 400:
+                            raise PlanetFitnessError(f"Unexpected redirect HTTP {resp.status}")
 
                         if resp.status == 401:
                             if require_auth and not reauth_attempted and not is_write:
                                 reauth_attempted = True
                                 needs_reauth = True
                             else:
-                                async with self._auth_lock:
-                                    if self._auth_generation == auth_gen_before:
-                                        self._authenticated_until = None
+                                # Do not acquire the login lock inside the semaphore.
+                                if self._auth_generation == auth_gen_before:
+                                    self._authenticated_until = None
                                 raise PlanetFitnessAuthError(
                                     "Authentication expired or invalid"
                                 )
@@ -833,13 +930,8 @@ class PlanetFitnessClient:
         await self.async_login(force=True)
         info = await self._request_json("GET", "/v1/me/info", require_auth=True)
         home_studio_id: int | None = None
-        raw_identity = (self._email or "").lower()
-
+        account_hash = self._identity_hash(info)
         if isinstance(info, dict):
-            if info.get("id") is not None:
-                raw_identity = f"uid:{info['id']}"
-            elif info.get("uuid"):
-                raw_identity = f"uuid:{info['uuid']}"
             connects = info.get("studioConnects")
             if isinstance(connects, list):
                 primary = next(
@@ -856,8 +948,7 @@ class PlanetFitnessClient:
             if isinstance(home, dict) and home.get("id") is not None:
                 home_studio_id = int(home["id"])
 
-        tenant = self._whitelabel.tenant_name if self._whitelabel else DEFAULT_TENANT
-        return opaque_hash(f"{tenant}:{raw_identity}"), home_studio_id
+        return account_hash, home_studio_id
 
     async def async_get_membership_summary(self) -> MembershipSummary | None:
         """Fetch optional non-sensitive membership summary (plan name & renewal date)."""
@@ -1032,6 +1123,10 @@ class PlanetFitnessClient:
                 raise PlanetFitnessUnexpectedResponseError(
                     "Single-appointment availability response is not a dict"
                 )
+            if payload.get("id") is not None and (
+                isinstance(payload["id"], bool) or str(payload["id"]) != str(benefit_id)
+            ):
+                raise PlanetFitnessUnexpectedResponseError("Unexpected benefit identifier")
             if payload.get("name"):
                 resolved_name = str(payload["name"]).strip()
             if payload.get("categoryKey"):
@@ -1065,7 +1160,7 @@ class PlanetFitnessClient:
             for slot in self._parse_slots(
                 payload.get("slots"), studio_id, benefit_id, zone_id
             ):
-                if slot.bookable and not slot.already_booked and slot.end > now:
+                if not slot.already_booked and slot.start > now:
                     collected_slots[slot.stable_key] = slot
 
             cursor = chunk_end + timedelta(days=1)
@@ -1097,7 +1192,7 @@ class PlanetFitnessClient:
                     valid_extra = [
                         s
                         for s in extra_slots
-                        if s.bookable and not s.already_booked and s.end > now
+                        if not s.already_booked and s.start > now
                     ]
                     if valid_extra:
                         next_slot = min(valid_extra, key=lambda s: s.start)
@@ -1153,12 +1248,21 @@ class PlanetFitnessClient:
             ):
                 continue
 
-            slot_studio_id = studio_id
-            studio_obj = entry.get("studio")
-            if isinstance(studio_obj, dict) and studio_obj.get("id") is not None:
-                slot_studio_id = int(studio_obj["id"])
-
-            resource_ids = _extract_resource_ids(entry)
+            studio_obj = entry.get("studio", {})
+            if (
+                not isinstance(studio_obj, dict)
+                or start.astimezone(UTC) >= end.astimezone(UTC)
+                or ("bookable" in entry and entry["bookable"] is not True)
+                or entry.get("alreadyBooked", False) is not False
+                or entry.get("onWaitingList", False) is not False
+            ):
+                continue
+            try:
+                _consistent_id(studio_id, studio_obj.get("id"), entry.get("studioId"))
+                _consistent_id(benefit_id, entry.get("benefitId"))
+                resource_ids = _extract_resource_ids(entry)
+            except ValueError:
+                continue
             labels: list[str] = [
                 emp["displayedName"].strip()
                 for emp in entry.get("employees") or []
@@ -1169,7 +1273,7 @@ class PlanetFitnessClient:
 
             slots.append(
                 AppointmentSlot(
-                    studio_id=slot_studio_id,
+                    studio_id=studio_id,
                     benefit_id=benefit_id,
                     start=start,
                     end=end,
@@ -1177,9 +1281,8 @@ class PlanetFitnessClient:
                     raw_end=raw_end,
                     resource_ids=resource_ids,
                     resource_label=", ".join(labels) if labels else None,
-                    bookable=bool(entry.get("bookable", True)),
-                    already_booked=bool(entry.get("alreadyBooked", False)),
-                    on_waiting_list=bool(entry.get("onWaitingList", False)),
+                    # Slots without an explicit booking flag are informational only.
+                    bookable=entry.get("bookable") is True,
                 )
             )
         return slots
@@ -1482,8 +1585,11 @@ class PlanetFitnessClient:
         for item in data:
             if not isinstance(item, dict) or item.get("id") is None:
                 continue
-            cid = int(item["id"])
-            bid = int(item["benefitId"]) if item.get("benefitId") is not None else None
+            try:
+                cid = _positive_id(item["id"])
+                bid = _consistent_id(item.get("benefitId"))
+            except ValueError:
+                continue
             name = str(item.get("name") or "Clase").strip()
             desc = (
                 str(item["description"]).strip() if item.get("description") else None
@@ -1498,7 +1604,7 @@ class PlanetFitnessClient:
                 if isinstance(item.get("maxParticipants"), int)
                 else None
             )
-            wl_active = bool(item.get("waitingListActive", False))
+            wl_active = item.get("waitingListActive") is True
             canceled = bool(
                 item.get("canceled") or item.get("appointmentStatus") == "CANCELED"
             )
@@ -1515,11 +1621,20 @@ class PlanetFitnessClient:
                     continue
                 st = parse_magicline_datetime(slot.get("startDateTime"), zone_id)
                 en = parse_magicline_datetime(slot.get("endDateTime"), zone_id)
-                if not st or not en:
+                st_studio = slot.get("studio", {})
+                if (
+                    not st or not en or st.astimezone(UTC) >= en.astimezone(UTC)
+                    or not isinstance(st_studio, dict)
+                    or slot.get("alreadyBooked", False) is not False
+                    or slot.get("onWaitingList", False) is not False
+                ):
                     continue
-                st_studio = (
-                    slot.get("studio") if isinstance(slot.get("studio"), dict) else {}
-                )
+                try:
+                    _consistent_id(studio_id, st_studio.get("id"), slot.get("studioId"))
+                    _consistent_id(cid, slot.get("courseAppointmentId"))
+                    _consistent_id(bid, slot.get("benefitId"))
+                except ValueError:
+                    continue
                 sessions.append(
                     CourseSession(
                         course_id=cid,
@@ -1527,14 +1642,14 @@ class PlanetFitnessClient:
                         name=name,
                         start=st,
                         end=en,
-                        studio_id=int(st_studio.get("id", studio_id)),
+                        studio_id=studio_id,
                         studio_name=str(st_studio.get("name") or f"Club {studio_id}"),
                         description=desc,
                         booked_participants=booked,
                         max_participants=max_p,
                         waiting_list_active=wl_active,
                         canceled=canceled,
-                        bookable=bool(slot.get("bookable", not canceled)),
+                        bookable=slot.get("bookable") is True and not canceled,
                         pricing=pricing,
                     )
                 )
@@ -1620,26 +1735,26 @@ class PlanetFitnessClient:
                 if val is not None and not isinstance(val, bool) and str(val).strip():
                     raw_booking_ids.add(str(val).strip().lower())
 
-            numeric_id: int | None = None
-            for id_key in ("id", "calendarItemId"):
-                raw_id = item.get(id_key)
-                if isinstance(raw_id, int) and not isinstance(raw_id, bool):
-                    numeric_id = raw_id
-                    raw_numeric_ids.add(raw_id)
-                    break
-                if isinstance(raw_id, str) and raw_id.strip().isdigit():
-                    numeric_id = int(raw_id.strip())
-                    raw_numeric_ids.add(numeric_id)
-                    break
+            for id_key in ("id", "calendarItemId", "bookingId"):
+                with contextlib.suppress(ValueError):
+                    raw_numeric_ids.add(_positive_id(item.get(id_key)))
 
-            item_type = str(item.get("itemType") or "APPOINTMENT")
+            item_type = item.get("itemType")
             if item_type == "WORKOUT":
                 continue
 
             start = parse_magicline_datetime(item.get("startDateTime"), zone_id)
             end = parse_magicline_datetime(item.get("endDateTime"), zone_id)
-            raw_uuid = item.get("uuid") or item.get("id")
-            if not start or not end or raw_uuid is None:
+            if (
+                not start or not end or start.astimezone(UTC) >= end.astimezone(UTC)
+                or not isinstance(item_type, str) or not item_type.strip()
+                or any(
+                    item.get(key) is not None and (
+                        not isinstance(item[key], str) or not item[key].strip()
+                    )
+                    for key in ("status", "customerStatus")
+                )
+            ):
                 # Incomplete/malformed reservation record: never treat as vanished!
                 skipped_records += 1
                 continue
@@ -1677,17 +1792,24 @@ class PlanetFitnessClient:
             if not include_canceled and booking_status == BookingStatus.CANCELED:
                 continue
 
-            studio = item.get("studio") if isinstance(item.get("studio"), dict) else {}
-            raw_benefit = item.get("benefitId") or (
-                item.get("benefit", {}).get("id")
-                if isinstance(item.get("benefit"), dict)
-                else None
-            )
-            raw_course = item.get("courseAppointmentId") or item.get("courseId")
+            studio = item.get("studio", {})
+            benefit = item.get("benefit", {})
+            if not isinstance(studio, dict) or not isinstance(benefit, dict):
+                skipped_records += 1
+                continue
+            try:
+                booking_id, numeric_id = _booking_identifiers(item)
+                studio_id = _consistent_id(studio.get("id"), item.get("studioId"))
+                raw_benefit = _consistent_id(item.get("benefitId"), benefit.get("id"))
+                raw_course = _consistent_id(item.get("courseAppointmentId"), item.get("courseId"))
+                resource_ids = _extract_resource_ids(item)
+            except ValueError:
+                skipped_records += 1
+                continue
 
             bookings.append(
                 MemberBooking(
-                    booking_id=str(raw_uuid),
+                    booking_id=booking_id,
                     numeric_id=numeric_id,
                     title=str(
                         item.get("title") or item.get("name") or "Reserva"
@@ -1695,13 +1817,11 @@ class PlanetFitnessClient:
                     item_type=item_type,
                     start=start,
                     end=end,
-                    studio_id=(
-                        int(studio["id"]) if studio.get("id") is not None else None
-                    ),
+                    studio_id=studio_id,
                     studio_name=str(studio["name"]) if studio.get("name") else None,
-                    benefit_id=int(raw_benefit) if raw_benefit is not None else None,
-                    course_id=int(raw_course) if raw_course is not None else None,
-                    resource_ids=_extract_resource_ids(item),
+                    benefit_id=raw_benefit,
+                    course_id=raw_course,
+                    resource_ids=resource_ids,
                     status=raw_status,
                     booking_status=booking_status,
                     cancelable=(

@@ -7,25 +7,35 @@ from __future__ import annotations
 
 import asyncio
 import json
+import tracemalloc
+from collections import Counter
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from homeassistant.const import EVENT_CALL_SERVICE
-from homeassistant.core import Event, HomeAssistant, ServiceCall
+from homeassistant.core import Event, HomeAssistant, ServiceCall, callback
 from homeassistant.helpers.storage import Store
+from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from custom_components.planet_fitness_es.api import PlanetFitnessClient
 from custom_components.planet_fitness_es.const import (
     DOMAIN,
+    EVENT_WATCH_BOOKED,
+    EVENT_WATCH_MATCHED,
     MAX_PERSISTED_NOTIFICATIONS,
     MAX_PROCESSED_MESSAGE_IDS,
     MAX_WATCH_ACTIVITY_ENTRIES,
     SERVICE_ACKNOWLEDGE_NOTIFICATION,
     SERVICE_HANDLE_REPLY,
     SERVICE_LIST_NOTIFICATIONS,
+)
+from custom_components.planet_fitness_es.coordinator import (
+    ClubCoordinator,
+    CutsCoordinator,
 )
 from custom_components.planet_fitness_es.models import (
     BookingOutcome,
@@ -35,6 +45,7 @@ from custom_components.planet_fitness_es.models import (
     PricingInfo,
     WatchMode,
     WatchStatus,
+    opaque_hash,
 )
 from custom_components.planet_fitness_es.watches import (
     PreAuthorization,
@@ -48,7 +59,7 @@ from .conftest import (
     build_mock_client,
     make_availability,
 )
-from .test_api import _FakeResponse, _make_session
+from .test_api import _FakeResponse
 from .test_autonomous_050 import TZ_MADRID, _member_entry, _slot_at
 
 # ======================================================================
@@ -71,18 +82,21 @@ class _ForbiddenAIDetector:
                 f"Forbidden AI service called: {call.domain}.{call.service}"
             )
 
-        for domain, service in (
+        self._guards = (
             ("conversation", "process"),
             ("openai_conversation", "generate_content"),
             ("google_generative_ai_conversation", "generate_content"),
             ("ai_task", "generate_data"),
-        ):
+            ("groq", "generate_content"),
+        )
+        for domain, service in self._guards:
             self.hass.services.async_register(domain, service, _guarded_ai)
 
+        @callback
         def _on_call_service(event: Event) -> None:
             dom = str(event.data.get("domain") or "").lower()
             svc = str(event.data.get("service") or "").lower()
-            if any(k in dom for k in ("conversation", "openai", "gemini", "groq", "llm", "ai_task")):
+            if (dom, svc) not in self._guards and any(k in dom for k in ("conversation", "openai", "gemini", "groq", "llm", "ai_task")):
                 self.calls.append((dom, svc, dict(event.data.get("service_data") or {})))
 
         self._unsub = self.hass.bus.async_listen(EVENT_CALL_SERVICE, _on_call_service)
@@ -91,6 +105,8 @@ class _ForbiddenAIDetector:
         if self._unsub is not None:
             self._unsub()
             self._unsub = None
+            for domain, service in self._guards:
+                self.hass.services.async_remove(domain, service)
 
 
 @pytest.mark.asyncio
@@ -103,8 +119,12 @@ async def test_ai_detector_positive_control(hass: HomeAssistant) -> None:
             await hass.services.async_call(
                 "conversation", "process", {"text": "ping"}, blocking=True
             )
-        assert len(detector.calls) >= 1
-        assert detector.calls[0][:2] == ("conversation", "process")
+        with pytest.raises(AssertionError, match="Forbidden AI service called"):
+            await hass.services.async_call("ai_task", "generate_data", {}, blocking=True)
+        await hass.async_block_till_done()
+        assert [c[:2] for c in detector.calls] == [
+            ("conversation", "process"), ("ai_task", "generate_data")
+        ]
     finally:
         detector.uninstall()
 
@@ -114,10 +134,12 @@ async def test_ai_detector_positive_control(hass: HomeAssistant) -> None:
     ("sim_days", "start_iso", "min_expected_cycles"),
     [
         (1, "2027-01-01T08:00:00+00:00", 140),     # 24h full adaptive cycles (5/10/15m)
+        (1, "2027-03-27T18:00:00+00:00", 140),
+        (1, "2027-10-30T18:00:00+00:00", 140),
         (7, "2027-01-01T08:00:00+00:00", 800),     # 7d full adaptive cycles
         (30, "2026-12-20T08:00:00+00:00", 2800),   # 30d across year boundary 2026->2027
     ],
-    ids=["sim-24h", "sim-7d", "sim-30d-year-boundary"],
+    ids=["sim-24h", "sim-CET-CEST", "sim-CEST-CET", "sim-7d", "sim-30d-year-boundary"],
 )
 async def test_virtual_clock_long_duration_zero_ai_and_real_http_metrics(
     hass: HomeAssistant,
@@ -127,11 +149,14 @@ async def test_virtual_clock_long_duration_zero_ai_and_real_http_metrics(
 ) -> None:
     """Real virtual-clock simulation advancing by actual scheduled poll intervals (0 AI calls)."""
     detector = _ForbiddenAIDetector(hass)
-    detector.install()
-
     start_utc = datetime.fromisoformat(start_iso)
     end_utc = start_utc + timedelta(days=sim_days)
-    entry_id = f"sim-{sim_days}d"
+    entry = _member_entry(allow_writes=True, allow_auto=True)
+    entry.add_to_hass(hass)
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, "account_hash": opaque_hash("demo:uid:7")}
+    )
+    entry_id = entry.entry_id
 
     wm = WatchManager(
         hass,
@@ -139,9 +164,15 @@ async def test_virtual_clock_long_duration_zero_ai_and_real_http_metrics(
         studio_id=DEMO_STUDIO_ID,
         studio_name=DEMO_STUDIO_NAME,
         zone_id="Europe/Madrid",
-        account_hash="sim-acc",
+        account_hash=entry.data["account_hash"],
     )
-    # Create 2 simultaneous watches: one near (auto_book), one mid/far (notify_and_select)
+    # A separate authorization expires while no slots are published.
+    today = start_utc.astimezone(TZ_MADRID).date()
+    expiring = await wm.async_create(
+        label="Expiry", benefit_id=DEMO_BENEFIT_MEN_ID, start_date=today, end_date=today,
+        time_from="21:00", time_to="22:00", mode=WatchMode.AUTO_BOOK,
+        authorize_auto_book=True, requester_id="Owner", chat_id="Chat", now_utc=start_utc,
+    )
     near_day = (start_utc + timedelta(days=1)).astimezone(TZ_MADRID).date()
     mid_day = (start_utc + timedelta(days=min(5, sim_days))).astimezone(TZ_MADRID).date()
     await wm.async_create(
@@ -184,38 +215,10 @@ async def test_virtual_clock_long_duration_zero_ai_and_real_http_metrics(
             now_utc=start_utc,
         )
 
-    # Track real underlying HTTP requests separately from Python method calls inside the loop!
-    underlying_http_gets = 0
-    python_avail_calls = 0
-    current_sim_slots: list[dict[str, Any]] = []
-
-    def _http_handler(method: str, url: str, **kwargs: Any) -> _FakeResponse:
-        nonlocal underlying_http_gets
-        underlying_http_gets += 1
-        if url.endswith("/whitelabelconfigs/web"):
-            return _FakeResponse(body={"tenantName": "demo"})
-        if url.endswith("/next-available"):
-            return _FakeResponse(status=404, body={})
-        return _FakeResponse(
-            body={
-                "id": DEMO_BENEFIT_MEN_ID,
-                "name": "PF Cuts Hombre",
-                "duration": 20,
-                "bookingInfo": {"usable": True, "state": "MEMBER_ONLY"},
-                "slots": list(current_sim_slots),
-            }
-        )
-
-    client = PlanetFitnessClient(_make_session(_http_handler))
-
-    # Now run virtual clock stepping strictly by recommended_poll_interval_minutes!
-    cycles = 0
-    total_events = 0
-    write_attempts = 0
-    simulated_bookings = 0
-    restarted_after_match = False
+    # Count client calls, HTTP attempts, watch evaluations and notifications independently.
+    counters: Counter[str] = Counter()
+    intervals: Counter[int] = Counter()
     cursor = start_utc
-    slot_appear_at = start_utc + timedelta(hours=12)
     slot_near = _slot_at(near_day, "16:40", "17:00")
     slot_mid = _slot_at(mid_day, "17:20", "17:40")
 
@@ -230,87 +233,206 @@ async def test_virtual_clock_long_duration_zero_ai_and_real_http_metrics(
             "alreadyBooked": False,
         }
 
-    async def _fake_auto_book(watch: Any, avail: Any, slot: Any) -> dict[str, Any]:
-        nonlocal write_attempts, simulated_bookings
-        write_attempts += 1
-        simulated_bookings += 1
+    class VirtualDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cursor.astimezone(tz) if tz else cursor.replace(tzinfo=None)
+
+    class Session:
+        # Keep no request history in memory. An unrecognized route must fail the test.
+        def post(self, url, **kwargs):
+            assert url.endswith("/login")
+            counters["login"] += 1
+            return _FakeResponse(status=204)
+
+        def request(self, method, url, **kwargs):
+            assert method == "GET"
+            counters["gets"] += 1
+            if url.endswith("/whitelabelconfigs/web"):
+                return _FakeResponse(body={"tenantName": "demo"})
+            if url.endswith("/v1/me/info"):
+                counters["profile"] += 1
+                return _FakeResponse(body={"id": 7})
+            assert url.endswith((f"/single-appointment-benefit/{DEMO_BENEFIT_MEN_ID}", "/next-available"))
+            age = cursor - start_utc
+            if timedelta(hours=6) <= age < timedelta(hours=7):
+                counters["offline"] += 1
+                raise TimeoutError
+            if timedelta(days=8) <= age < timedelta(days=9):
+                counters["503"] += 1
+                return _FakeResponse(status=503)
+            if url.endswith("/next-available"):
+                counters["next"] += 1
+                return _FakeResponse(status=404, body={})
+            counters["chunks"] += 1
+            params = kwargs["params"]
+            first = date.fromisoformat(params["startDate"])
+            last = date.fromisoformat(params["endDate"])
+            assert 0 <= (last - first).days < 7
+            slots = [
+                _raw_slot(slot)
+                for slot in (slot_near, slot_mid)
+                if timedelta(hours=12) <= age < timedelta(hours=14) and first <= slot.start.date() <= last
+            ]
+            return _FakeResponse(body={
+                "id": DEMO_BENEFIT_MEN_ID,
+                "name": "PF Cuts Hombre",
+                "duration": 20,
+                "bookingInfo": {
+                    "usable": True, "state": "MEMBER_ONLY", "consumesContingent": False,
+                    "money": {"amount": "0.00", "currency": "EUR"},
+                },
+                "slots": slots,
+            })
+
+    class Client(PlanetFitnessClient):
+        async def async_get_benefit_availability(self, *args, **kwargs):
+            counters["availability"] += 1
+            return await super().async_get_benefit_availability(*args, **kwargs)
+
+        @staticmethod
+        def _backoff_delay(attempt):
+            # Intra-request retries run immediately; retain actual poll intervals.
+            return 0
+
+    async def _fake_auto_book(watch, avail, slot):
+        counters["write_attempts"] += 1
+        assert slot.stable_key == slot_near.stable_key
         return {"outcome": "confirmed", "confirmed": True, "booking_id": "sim-bk-1"}
 
+    def _coordinators():
+        client = Client(Session(), email="demo@example.com", password="demo", expected_account_hash=entry.data["account_hash"])
+        club = ClubCoordinator(hass, entry, client)
+        cuts = CutsCoordinator(hass, entry, client, club, watches=wm)
+        cuts.set_auto_book_callback(_fake_auto_book)
+        cuts.refresh_adaptive_interval(cursor.astimezone(TZ_MADRID))
+        return client, club, cuts
+
+    async def _shutdown():
+        counters["client_request_count"] += client.request_count
+        await cuts.async_shutdown()
+        await club.async_shutdown()
+        await client.async_close()
+
+    def _clock_now(tz=None):
+        return cursor.astimezone(tz or TZ_MADRID)
+
+    # Count actual completed evaluation calls, including those without events.
+    evaluate = WatchManager.async_evaluate
+    generated = []
+
+    async def _measured_evaluate(self, *args, **kwargs):
+        events = await evaluate(self, *args, **kwargs)
+        counters["evaluations"] += 1
+        generated.extend(event["payload"]["notification_id"] for event in events)
+        return events
+
+    # Synthetic bridge is offline from startup and returns after the reload.
+    # A local read of the queue is not evidence of delivery.
+    accepted: set[str] = set()
+    restarted_after_match = False
+    client, club, cuts = _coordinators()
+    tasks_before = asyncio.all_tasks()
+    detector.install()
+    tracing = tracemalloc.is_tracing()
+    if not tracing:
+        tracemalloc.start()
     try:
-        while cursor < end_utc:
-            cycles += 1
-            now_local = cursor.astimezone(TZ_MADRID)
-            # Simulate temporary outage at hour 6..7 (skip evaluate, recover cleanly)
-            if start_utc + timedelta(hours=6) <= cursor < start_utc + timedelta(hours=7):
-                interval = wm.recommended_poll_interval_minutes(now_local, default_interval=10)
-                cursor += timedelta(minutes=interval)
-                continue
+        with (
+            patch("custom_components.planet_fitness_es.api.datetime", VirtualDateTime),
+            patch("custom_components.planet_fitness_es.watches.datetime", VirtualDateTime),
+            patch("custom_components.planet_fitness_es.coordinator.dt_util", SimpleNamespace(now=_clock_now, utcnow=lambda: cursor)),
+            patch.object(WatchManager, "async_evaluate", _measured_evaluate),
+        ):
+            while cursor < end_utc:
+                age = cursor - start_utc
+                if not restarted_after_match and age >= timedelta(hours=16):
+                    await _shutdown()
+                    wm = WatchManager(
+                        hass, entry_id, studio_id=DEMO_STUDIO_ID, studio_name=DEMO_STUDIO_NAME,
+                        zone_id="Europe/Madrid", account_hash=entry.data["account_hash"],
+                    )
+                    await wm.async_load()
+                    client, club, cuts = _coordinators()
+                    restored = await wm.async_list_notifications(now_utc=cursor)
+                    assert any(n["status"] == NotificationStatus.PENDING and n["event_type"] == EVENT_WATCH_BOOKED for n in restored)
+                    assert any(n["status"] == NotificationStatus.EXPIRED and n["event_type"] == EVENT_WATCH_MATCHED for n in restored)
+                    restarted_after_match = True
 
-            # Simulate HA restart AFTER slot appearance & booking (hour 16)
-            if not restarted_after_match and cursor >= start_utc + timedelta(hours=16):
-                restarted_after_match = True
-                wm = WatchManager(
-                    hass,
-                    entry_id,
-                    studio_id=DEMO_STUDIO_ID,
-                    studio_name=DEMO_STUDIO_NAME,
-                    zone_id="Europe/Madrid",
-                    account_hash="sim-acc",
-                )
-                await wm.async_load()
-
-            if slot_appear_at <= cursor < slot_appear_at + timedelta(hours=2):
-                current_sim_slots = [_raw_slot(slot_near), _raw_slot(slot_mid)]
-            else:
-                current_sim_slots = []
-
-            # Periodically exercise real client HTTP chunking inside the virtual-clock loop
-            if cycles <= 20 or cycles % 25 == 0:
-                python_avail_calls += 1
-                avail = await client.async_get_benefit_availability(
-                    DEMO_STUDIO_ID,
-                    DEMO_BENEFIT_MEN_ID,
-                    horizon_days=14,
-                    start_day=now_local.date(),
-                )
-            else:
-                slots_tuple = (
-                    (slot_near, slot_mid) if current_sim_slots else ()
-                )
-                avail = make_availability(slots=slots_tuple)
-
-            evs = await wm.async_evaluate(
-                {DEMO_BENEFIT_MEN_ID: avail},
-                now_local=now_local,
-                now_utc=cursor,
-                club_name=DEMO_STUDIO_NAME,
-                entry_id=entry_id,
-                allow_booking_writes=True,
-                allow_auto_booking=True,
-                auto_book_callback=_fake_auto_book,
-            )
-            total_events += len(evs)
-            interval = wm.recommended_poll_interval_minutes(now_local, default_interval=10)
-            assert interval in (5, 10, 15)
-            cursor += timedelta(minutes=interval)
-
-        assert cycles >= min_expected_cycles
-        assert total_events >= 2
-        assert restarted_after_match is True
-        assert python_avail_calls >= 20
-        assert underlying_http_gets >= python_avail_calls * 2  # 14d horizon >= 2x7d HTTP chunks/call
-        assert len(detector.calls) == 0
-        assert write_attempts == 1
-        assert simulated_bookings == 1
-        assert len(wm.recent_activity) <= MAX_WATCH_ACTIVITY_ENTRIES
+                counters["polls"] += 1
+                await cuts.async_refresh()
+                if not cuts.last_update_success:
+                    assert isinstance(cuts.last_exception, UpdateFailed)
+                    counters["failed_polls"] += 1
+                else:
+                    assert cuts.raw_data[DEMO_BENEFIT_MEN_ID].checked_at == cursor
+                    assert bool(cuts.raw_data[DEMO_BENEFIT_MEN_ID].slots) == (timedelta(hours=12) <= age < timedelta(hours=14))
+                if restarted_after_match:
+                    pending = await wm.async_list_notifications(status=NotificationStatus.PENDING, now_utc=cursor)
+                    for notification in pending:
+                        nid = notification["notification_id"]
+                        assert nid not in accepted
+                        assert notification["event_type"] != EVENT_WATCH_MATCHED
+                        await wm.async_acknowledge_notification(
+                            nid, status=NotificationStatus.ACCEPTED_BY_BRIDGE,
+                            bridge_message_id=f"demo-{len(accepted)}", now_utc=cursor,
+                        )
+                        accepted.add(nid)
+                interval = cuts.update_interval
+                assert interval in (timedelta(minutes=5), timedelta(minutes=10), timedelta(minutes=15))
+                intervals[int(interval.total_seconds()) // 60] += 1
+                cursor += interval
+        await _shutdown()
+        await hass.async_block_till_done()
+        residual = asyncio.all_tasks() - tasks_before
+        assert not residual
         notifs = await wm.async_list_notifications(now_utc=end_utc)
-        assert len(notifs) <= MAX_PERSISTED_NOTIFICATIONS
-        # Check persisted JSON size stays compact (< 32 KB)
         raw_store = await wm._store.async_load()
         assert raw_store is not None
+        store_bytes = len(json.dumps(raw_store, ensure_ascii=False).encode())
         assert len(json.dumps(raw_store)) < 32768
         assert len(raw_store.get("processed_message_ids", [])) <= MAX_PROCESSED_MESSAGE_IDS
+        assert len(wm.recent_activity) <= MAX_WATCH_ACTIVITY_ENTRIES
+        assert len(notifs) <= MAX_PERSISTED_NOTIFICATIONS
+        assert restarted_after_match
+        assert counters["polls"] == counters["availability"] == sum(intervals.values())
+        assert counters["evaluations"] >= min_expected_cycles
+        assert 0 < counters["failed_polls"] == counters["polls"] - counters["evaluations"]
+        assert counters["profile"] == counters["login"] > 0
+        assert counters["offline"] > 0
+        assert (counters["503"] > 0) == (sim_days == 30)
+        assert counters["client_request_count"] == counters["gets"] + counters["login"]
+        assert counters["availability"] >= 20
+        assert counters["gets"] >= counters["availability"] * 2
+        assert counters["chunks"] >= (counters["polls"] - counters["failed_polls"]) * 2
+        assert not detector.calls
+        assert counters["write_attempts"] == 1
+        bookings = sum(w["status"] == WatchStatus.BOOKED for w in raw_store["watches"])
+        pending_ops = sum(w.get("pending_booking") is not None for w in raw_store["watches"])
+        assert bookings == 1 and pending_ops == 0
+        expired_watch = next(w for w in raw_store["watches"] if w["watch_id"] == expiring.watch_id)
+        assert expired_watch["status"] == WatchStatus.EXPIRED
+        assert expired_watch["pre_authorization"]["revoked_at"]
+        assert len(generated) >= 3
+        kinds = Counter(n["event_type"] for n in notifs)
+        assert kinds[EVENT_WATCH_MATCHED] == kinds[EVENT_WATCH_BOOKED] == 1
+        expired = {n["notification_id"] for n in notifs if n["status"] == NotificationStatus.EXPIRED}
+        assert len(expired) == 1
+        assert set(generated) == accepted | expired
+        lost = set(generated) - {n["notification_id"] for n in notifs}
+        duplicates = len(generated) - len({(n["watch_id"], n["event_type"]) for n in notifs})
+        assert not lost and not duplicates
+        current_bytes, peak_bytes = tracemalloc.get_traced_memory()
+        print("PF_METRICS", json.dumps({
+            "days": sim_days, "start": start_iso, **counters, "intervals": intervals,
+            "ai_calls": len(detector.calls), "generated": len(generated), "accepted": len(accepted),
+            "expired": len(expired), "lost": len(lost), "duplicates": duplicates,
+            "bookings": bookings, "pending_operations": pending_ops, "residual_tasks": len(residual),
+            "watch_store_bytes": store_bytes, "traced_bytes": current_bytes, "peak_bytes": peak_bytes,
+        }, sort_keys=True))
     finally:
+        if not tracing:
+            tracemalloc.stop()
         detector.uninstall()
         await client.async_close()
         await wm.async_remove_storage()

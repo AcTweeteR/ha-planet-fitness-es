@@ -81,7 +81,7 @@ _HOUR_WORDS = (
     "una", "dos", "tres", "cuatro", "cinco", "seis",
     "siete", "ocho", "nueve", "diez", "once", "doce",
 )
-_REFERENCE_RE = re.compile(r"(p[0-9a-f]{1,12})\s+(.+)")
+_REFERENCE_RE = re.compile(r"(p[1-9][0-9]{0,11})\s+(.+)")
 _SINGLE_CONFIRM_PHRASES: frozenset[str] = frozenset(
     {
         "esa misma",
@@ -98,24 +98,17 @@ _SINGLE_CONFIRM_PHRASES: frozenset[str] = frozenset(
 )
 _DECLINE_CONTINUE_PHRASES: frozenset[str] = frozenset(
     {
-        "no",
         "ninguna",
         "ninguno",
         "avisame si aparece otra",
         "sigue buscando",
         "seguir buscando",
-        "espera",
-        "esperar",
-        "otra",
         "no gracias",
         "ninguna sigue buscando",
-        "paso",
     }
 )
 _CANCEL_SEARCH_PHRASES: frozenset[str] = frozenset(
     {
-        "cancela",
-        "cancelar",
         "cancela la busqueda",
         "cancelar la busqueda",
         "cancela busqueda",
@@ -131,16 +124,12 @@ _CANCEL_SEARCH_PHRASES: frozenset[str] = frozenset(
 )
 _PAUSE_SEARCH_PHRASES: frozenset[str] = frozenset(
     {
-        "pausa",
-        "pausar",
         "pausa la busqueda",
         "pausar la busqueda",
     }
 )
 _RESUME_SEARCH_PHRASES: frozenset[str] = frozenset(
     {
-        "reanuda",
-        "reanudar",
         "reanuda la busqueda",
         "vuelve a buscar",
         "volver a buscar",
@@ -201,11 +190,18 @@ def _parse_cleaned(cleaned: str) -> ParsedReply:
     if cleaned in _SINGLE_CONFIRM_PHRASES:
         return ParsedReply(intent="confirm_single", raw_normalized=cleaned)
 
-    # Anchored first / earliest / last / latest shortcuts (never substring-match unrelated chat!)
+    # "Más tarde" alone is ordinary conversation. "La más tarde" is
+    # chronological, whereas "la última" refers to the displayed order.
+    if cleaned.startswith("mas "):
+        return ParsedReply(intent="unknown", raw_normalized=cleaned)
     if _FIRST_RE.fullmatch(cleaned):
-        return ParsedReply(intent="select_first", index=1, raw_normalized=cleaned)
+        return ParsedReply(
+            intent="select_first", index=1, raw_normalized=cleaned,
+        )
     if _LAST_RE.fullmatch(cleaned):
-        return ParsedReply(intent="select_last", raw_normalized=cleaned)
+        return ParsedReply(
+            intent="select_last", raw_normalized=cleaned,
+        )
 
     # Anchored ordinal selection ("la segunda", "coge la tercera", "reserva la segunda")
     ord_match = _ORDINAL_RE.fullmatch(cleaned)

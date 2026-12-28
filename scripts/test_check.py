@@ -27,9 +27,15 @@ class ReleaseGate(unittest.TestCase):
 
     def fixture(self):
         folder = f"custom_components/{check.DOMAIN}/"
-        manifest = dict(domain=check.DOMAIN, name="Test", version="1.2.3",
-                        documentation="example", issue_tracker="example",
-                        codeowners=["@example"], config_flow=True)
+        manifest = {
+            "domain": check.DOMAIN,
+            "name": "Test",
+            "version": "1.2.3",
+            "documentation": "example",
+            "issue_tracker": "example",
+            "codeowners": ["@example"],
+            "config_flow": True,
+        }
         self.write(folder + "manifest.json", json.dumps(manifest))
         for file in ("__init__.py", "config_flow.py", "translations/en.json",
                      "translations/es.json", "brand/icon.png"):
