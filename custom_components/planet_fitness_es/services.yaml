@@ -14,6 +14,11 @@ check_availability:
         number:
           min: 1
           mode: box
+    service_name:
+      name: Nombre del servicio
+      required: false
+      selector:
+        text:
     horizon_days:
       name: Horizonte en días
       required: false
@@ -174,6 +179,12 @@ book_appointment:
       default: false
       selector:
         boolean:
+    acknowledged_member_terms:
+      name: Acepto condiciones de socio sin importe indicado en portal
+      required: false
+      default: false
+      selector:
+        boolean:
     acknowledged_terms:
       name: Condiciones aceptadas
       required: true
@@ -237,6 +248,12 @@ book_class:
         text:
     acknowledged_contingent:
       name: Acepto consumo de bono o prestación
+      required: false
+      default: false
+      selector:
+        boolean:
+    acknowledged_member_terms:
+      name: Acepto condiciones de socio sin importe indicado en portal
       required: false
       default: false
       selector:
