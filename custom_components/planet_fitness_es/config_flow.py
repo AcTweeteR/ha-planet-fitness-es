@@ -42,11 +42,14 @@ from .const import (
     AUTH_MODE_MEMBER,
     AUTH_MODE_PUBLIC,
     CONF_ACCOUNT_HASH,
+    CONF_ADAPTIVE_POLLING,
     CONF_ALERT_COOLDOWN_MINUTES,
     CONF_ALERT_GROUP_SLOTS,
     CONF_ALERT_MAX_DAYS,
     CONF_ALERT_MODE,
+    CONF_ALLOW_AUTO_BOOKING,
     CONF_ALLOW_BOOKING_WRITES,
+    CONF_ALLOW_CONTINGENT_BOOKING,
     CONF_AUTH_MODE,
     CONF_BENEFIT_IDS,
     CONF_BOOKINGS_SCAN_INTERVAL,
@@ -57,6 +60,7 @@ from .const import (
     CONF_CUTS_TIME_TO,
     CONF_CUTS_WEEKDAYS,
     CONF_EMAIL,
+    CONF_ENABLE_ALERTS,
     CONF_ENABLE_ATTENDANCE,
     CONF_HORIZON_DAYS,
     CONF_PASSWORD,
@@ -533,6 +537,12 @@ class PlanetFitnessOptionsFlow(OptionsFlow):
                     CONF_ALERT_GROUP_SLOTS: bool(
                         user_input.get(CONF_ALERT_GROUP_SLOTS, DEFAULT_ALERT_GROUP_SLOTS)
                     ),
+                    CONF_ENABLE_ALERTS: bool(
+                        user_input.get(CONF_ENABLE_ALERTS, True)
+                    ),
+                    CONF_ADAPTIVE_POLLING: bool(
+                        user_input.get(CONF_ADAPTIVE_POLLING, True)
+                    ),
                 }
                 if self.config_entry.data.get(CONF_AUTH_MODE) == AUTH_MODE_MEMBER:
                     cleaned[CONF_BOOKINGS_SCAN_INTERVAL] = int(
@@ -540,6 +550,12 @@ class PlanetFitnessOptionsFlow(OptionsFlow):
                     )
                     cleaned[CONF_ALLOW_BOOKING_WRITES] = bool(
                         user_input[CONF_ALLOW_BOOKING_WRITES]
+                    )
+                    cleaned[CONF_ALLOW_AUTO_BOOKING] = bool(
+                        user_input.get(CONF_ALLOW_AUTO_BOOKING, False)
+                    )
+                    cleaned[CONF_ALLOW_CONTINGENT_BOOKING] = bool(
+                        user_input.get(CONF_ALLOW_CONTINGENT_BOOKING, False)
                     )
                     cleaned[CONF_ENABLE_ATTENDANCE] = bool(
                         user_input[CONF_ENABLE_ATTENDANCE]
@@ -632,6 +648,14 @@ class PlanetFitnessOptionsFlow(OptionsFlow):
                 default=opts.get(CONF_ALERT_GROUP_SLOTS, DEFAULT_ALERT_GROUP_SLOTS),
             ): BooleanSelector(),
             vol.Required(
+                CONF_ENABLE_ALERTS,
+                default=opts.get(CONF_ENABLE_ALERTS, True),
+            ): BooleanSelector(),
+            vol.Required(
+                CONF_ADAPTIVE_POLLING,
+                default=opts.get(CONF_ADAPTIVE_POLLING, True),
+            ): BooleanSelector(),
+            vol.Required(
                 CONF_CLUB_SCAN_INTERVAL,
                 default=opts.get(CONF_CLUB_SCAN_INTERVAL, DEFAULT_CLUB_SCAN_INTERVAL),
             ): NumberSelector(
@@ -680,6 +704,18 @@ class PlanetFitnessOptionsFlow(OptionsFlow):
                 vol.Required(
                     CONF_ALLOW_BOOKING_WRITES,
                     default=opts.get(CONF_ALLOW_BOOKING_WRITES, False),
+                )
+            ] = BooleanSelector()
+            fields[
+                vol.Required(
+                    CONF_ALLOW_AUTO_BOOKING,
+                    default=opts.get(CONF_ALLOW_AUTO_BOOKING, False),
+                )
+            ] = BooleanSelector()
+            fields[
+                vol.Required(
+                    CONF_ALLOW_CONTINGENT_BOOKING,
+                    default=opts.get(CONF_ALLOW_CONTINGENT_BOOKING, False),
                 )
             ] = BooleanSelector()
             fields[

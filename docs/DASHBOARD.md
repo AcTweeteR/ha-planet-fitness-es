@@ -97,6 +97,42 @@ sections:
   - type: grid
     cards:
       - type: heading
+        heading: Búsquedas activas y actividad reciente
+        icon: mdi:radar
+      - type: tile
+        entity: sensor.planet_fitness_club_demo_madrid_active_watches
+        name: Búsquedas activas
+        icon: mdi:radar
+      - type: markdown
+        title: Vigilancia autónoma (0 IA)
+        content: >-
+          {% set w_ent = 'sensor.planet_fitness_club_demo_madrid_active_watches' %}
+          {% set watches = state_attr(w_ent, 'watches') or [] %}
+          {% set poll = state_attr(w_ent, 'poll_interval_minutes') | default(15) %}
+          Frecuencia adaptativa actual: **cada {{ poll }} min**
+          {% if watches %}
+          {% for w in watches %}
+          - **{{ w.label }}** · `{{ w.mode }}` · `{{ w.status }}`
+            📅 {{ w.start_date }} → {{ w.end_date }} · 🕓 {{ w.time_from }}-{{ w.time_to }} · Huecos: **{{ w.matches_count }}** · Auto-reserva: **{{ 'Sí' if w.auto_book_authorized else 'No' }}**
+          {% endfor %}
+          {% else %}
+          No hay búsquedas activas en este momento.
+          {% endif %}
+      - type: markdown
+        title: Actividad reciente
+        content: >-
+          {% set acts = state_attr('sensor.planet_fitness_club_demo_madrid_active_watches', 'recent_activity') or [] %}
+          {% if acts %}
+          {% for a in acts | reverse %}
+          - `{{ a.event }}` **{{ a.label }}** — {{ a.summary }}
+          {% endfor %}
+          {% else %}
+          Sin actividad reciente registrada.
+          {% endif %}
+
+  - type: grid
+    cards:
+      - type: heading
         heading: PF Cuts (Peluquería)
         icon: mdi:content-cut
       - type: tile

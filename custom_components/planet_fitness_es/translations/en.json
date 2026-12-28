@@ -78,10 +78,14 @@
           "alert_cooldown_minutes": "Alert cooldown (minutes, 0 = disabled)",
           "alert_max_days": "Alert window for 'Next days' mode (days)",
           "alert_group_slots": "Group simultaneous new slots into one event",
+          "enable_alerts": "Enable availability and watch alert events",
+          "adaptive_polling": "Adaptive polling frequency for active watches",
           "club_scan_interval": "Club & occupancy polling interval",
           "courses_scan_interval": "Classes polling interval",
           "bookings_scan_interval": "My bookings polling interval",
-          "allow_booking_writes": "Allow booking and cancellation actions",
+          "allow_booking_writes": "Allow immediate confirmed bookings and cancellations",
+          "allow_auto_booking": "Allow autonomous pre-authorized watch auto-booking",
+          "allow_contingent_booking": "Allow booking services that consume limited contingents/vouchers",
           "enable_attendance": "Enable attendance history polling (privacy-sensitive)"
         }
       }
@@ -157,6 +161,9 @@
       },
       "cuts_last_update": {
         "name": "PF Cuts last successful check"
+      },
+      "active_watches": {
+        "name": "Active watches"
       },
       "club_occupancy_percent": {
         "name": "Current occupancy"

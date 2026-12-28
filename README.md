@@ -35,7 +35,7 @@ Integración comunitaria e independiente para **Home Assistant** que conecta exc
 | Funcionalidad | Modo público (sin cuenta) | Modo socio (`miembro.planetfitness.es`) | Notas y límites del proveedor |
 | --- | --- | --- | --- |
 | **PF Cuts (próximo hueco, conteo y estado)** | Sí | Sí (incluye elegibilidad de membresía) | Horizonte hasta 28 días en bloques de ≤7 días, desglose hoy / mañana / 7d / 14d, filtros por días y franja horaria, enlace oficial al portal. |
-| **Avisos inteligentes de nuevos huecos** | Sí | Sí (excluye huecos ya reservados) | Evento `planet_fitness_es_slot_available` con cola pendiente sin pérdida en enfriamiento, agrupación automática, 5 modos y búsquedas temporales (`planet_fitness_es_watch_matched`). |
+| **Avisos inteligentes y búsquedas autónomas (0 IA)** | Sí (solo aviso) | Sí (aviso, selección o reserva automática opt-in) | Vigilancia 100 % local en HAOS (`notify_only`, `notify_and_select`, `auto_book`, `better_slot`), 0 llamadas periódicas a IA, frecuencia adaptativa `15/10/5 min`, coalescencia HTTP (10 búsquedas = 1 petición), franja horaria completa y caducidad en zona local. |
 | **Calendario de huecos PF Cuts** | Opcional | Opcional | Entidad `calendar` deshabilitada por defecto para ver los turnos libres en el calendario de HA. |
 | **Horarios de apertura y cierre** | Sí | Sí | Transiciones exactas al minuto en zona local del club (`Europe/Madrid`, `Atlantic/Canary`, etc.), cambios CET/CEST y festivos. |
 | **Clases colectivas** | Sí | Sí | Calendario `Clases del club` y sensor de próxima clase con plazas y lista de espera. |
@@ -71,6 +71,7 @@ Integración comunitaria e independiente para **Home Assistant** que conecta exc
 | `sensor` | `Huecos disponibles {servicio}` | Activada | Total de huecos compatibles en el horizonte. |
 | `sensor` | `Estado agenda {servicio}` | Activada | `available`, `no_slots`, `agenda_not_published`, `club_closed`, `service_not_included`. |
 | `sensor` | `Última comprobación correcta PF Cuts` | Activada (diagnóstico) | Marca temporal del último sondeo exitoso. |
+| `sensor` | `Búsquedas activas` | Activada | Número de búsquedas autónomas vigentes, frecuencia adaptativa e historial acotado (sin PII). |
 | `sensor` | `Aforo actual` | Activada | Porcentaje de ocupación actual + tendencia, comparación histórica, mejor franja horaria y previsión histórica (estimada). |
 | `sensor` | `Nivel de ocupación` | Activada | `low`, `normal`, `high`, `very_high`, `closed`, `not_published`. |
 | `sensor` | `Entradas activas` | Deshabilitada | Recuento de entradas activas solo si el club lo expone explícitamente. |
@@ -96,7 +97,8 @@ Integración comunitaria e independiente para **Home Assistant** que conecta exc
 | `planet_fitness_es.book_class` | Escritura (opt-in) | Reserva clase colectiva con validación de horario, aforo, precio y distinción estricta entre plaza confirmada (`confirmed`) y lista de espera (`waiting_list`). |
 | `planet_fitness_es.cancel_booking` | Escritura (opt-in) | Cancela una reserva propia tras validar titularidad y lista blanca *fail-closed* de políticas de cancelación (bloquea ante política desconocida, incompleta o vencida). |
 | `planet_fitness_es.prepare_operation` / `execute_confirmed_operation` | Confirmación segura (opt-in) | Flujo en dos pasos con token de un solo uso, caducidad corta y vinculación a solicitante/chat + revalidación en vivo de precio y disponibilidad. |
-| `planet_fitness_es.create_watch` / `list_watches` / `cancel_watch` | Búsqueda temporal | Crea, lista o cancela avisos temporales deduplicados con fecha límite y caducidad automática (`planet_fitness_es_watch_matched`). |
+| `planet_fitness_es.create_watch` / `update_watch` / `list_watches` / `get_watch` / `pause_watch` / `resume_watch` / `cancel_watch` / `cancel_all_watches` | Vigilancia autónoma (0 IA) | Gestiona búsquedas persistentes (`notify_only`, `notify_and_select`, `auto_book`, `better_slot`) con caducidad en zona horaria local y preferencias deterministas. |
+| `planet_fitness_es.get_watch_matches` / `select_watch_slot` / `authorize_auto_booking` / `revoke_auto_booking` / `get_watch_history` / `handle_reply` | Selección y autorización | Selección numerada congelada, autorización anticipada revocable, historial acotado y parser determinista local de respuestas cortas sin invocar IA. |
 
 ## Privacidad y seguridad
 

@@ -32,11 +32,14 @@ from .const import (
     ALERT_MODES,
     ALL_WEEKDAYS,
     AUTH_MODE_MEMBER,
+    CONF_ADAPTIVE_POLLING,
     CONF_ALERT_COOLDOWN_MINUTES,
     CONF_ALERT_GROUP_SLOTS,
     CONF_ALERT_MAX_DAYS,
     CONF_ALERT_MODE,
+    CONF_ALLOW_AUTO_BOOKING,
     CONF_ALLOW_BOOKING_WRITES,
+    CONF_ALLOW_CONTINGENT_BOOKING,
     CONF_AUTH_MODE,
     CONF_BENEFIT_IDS,
     CONF_BOOKINGS_SCAN_INTERVAL,
@@ -46,6 +49,7 @@ from .const import (
     CONF_CUTS_TIME_FROM,
     CONF_CUTS_TIME_TO,
     CONF_CUTS_WEEKDAYS,
+    CONF_ENABLE_ALERTS,
     CONF_ENABLE_ATTENDANCE,
     CONF_HORIZON_DAYS,
     CONF_STUDIO_ID,
@@ -91,7 +95,7 @@ from .trend import (
     measure_occupancy_trend,
     prune_samples,
 )
-from .watches import WatchManager
+from .watches import AutoBookCallback, WatchManager
 
 _LOGGER = logging.getLogger(__name__)
 _SLOT_STORE_VERSION = 1
@@ -246,6 +250,10 @@ class CutsCoordinator(_BasePFCoordinator[dict[int, BenefitAvailability]]):
             entry.options.get(CONF_CUTS_SCAN_INTERVAL, DEFAULT_CUTS_SCAN_INTERVAL)
         )
         super().__init__(hass, entry, client, "cuts", interval)
+        self._base_interval_minutes = interval
+        self.adaptive_polling = bool(entry.options.get(CONF_ADAPTIVE_POLLING, True))
+        self.enable_alerts = bool(entry.options.get(CONF_ENABLE_ALERTS, True))
+        self._auto_book_callback: AutoBookCallback | None = None
         self.studio_id = int(entry.data[CONF_STUDIO_ID])
         self.studio_name = str(
             entry.data.get(CONF_STUDIO_NAME, f"Club {self.studio_id}")
@@ -311,6 +319,61 @@ class CutsCoordinator(_BasePFCoordinator[dict[int, BenefitAvailability]]):
     def pending_notification_count(self) -> int:
         """Number of currently available slots waiting for cooldown to finish."""
         return len(self._pending_keys)
+
+    @property
+    def effective_poll_interval_minutes(self) -> int:
+        """Current effective polling interval in minutes (adaptive or configured)."""
+        if self.update_interval is None:
+            return self._base_interval_minutes
+        return max(1, int(self.update_interval.total_seconds() // 60))
+
+    def set_auto_book_callback(self, callback_fn: AutoBookCallback | None) -> None:
+        """Inject lock-protected auto-booking executor (avoids circular imports)."""
+        self._auto_book_callback = callback_fn
+
+    def refresh_adaptive_interval(self, now_local: datetime | None = None) -> int:
+        """Adjust coordinator update_interval based on active watch proximity."""
+        if self._watches is None:
+            return self._base_interval_minutes
+        local_dt = now_local or dt_util.now(parse_zone(self.zone_id))
+        mins = self._watches.recommended_poll_interval_minutes(
+            local_dt,
+            default_interval=self._base_interval_minutes,
+            adaptive_enabled=self.adaptive_polling,
+        )
+        new_delta = timedelta(minutes=mins)
+        if self.update_interval != new_delta:
+            self.update_interval = new_delta
+        return mins
+
+    async def async_trigger_watch_check_if_stale(self) -> None:
+        """Perform one immediate shared refresh only when cached data is stale or too short."""
+        now_utc = dt_util.utcnow()
+        now_local = dt_util.now(parse_zone(self.zone_id))
+        self.refresh_adaptive_interval(now_local)
+        needed_horizon = (
+            self._watches.required_query_horizon(
+                now_local, base_horizon_days=self.horizon_days
+            )
+            if self._watches is not None
+            else self.horizon_days
+        )
+        have_horizon = min(
+            (a.horizon_days for a in self.raw_data.values()), default=0
+        )
+        stale = (
+            self.last_successful_update is None
+            or (now_utc - self.last_successful_update) >= timedelta(seconds=60)
+            or have_horizon < needed_horizon
+        )
+        if stale:
+            await self.async_request_refresh()
+        else:
+            # Evaluate watches immediately against fresh cache with 0 HTTP requests!
+            await self._async_evaluate_watches(
+                self.raw_data, now_local=now_local, now_utc=now_utc
+            )
+            self.async_update_listeners()
 
     @property
     def _current_alert_signature(self) -> str:
@@ -503,17 +566,25 @@ class CutsCoordinator(_BasePFCoordinator[dict[int, BenefitAvailability]]):
         new_events: list[dict[str, Any]] = []
         earliest_wakeup: datetime | None = None
 
+        effective_horizon = (
+            self._watches.required_query_horizon(
+                now_local, base_horizon_days=self.horizon_days
+            )
+            if self._watches is not None
+            else self.horizon_days
+        )
+
         for benefit_id in benefit_ids:
             raw_avail = await self.client.async_get_benefit_availability(
                 self.studio_id,
                 benefit_id,
-                horizon_days=self.horizon_days,
+                horizon_days=effective_horizon,
                 studio_detail=studio_detail,
                 benefit_name=self._benefit_names.get(benefit_id),
             )
             self._benefit_names[benefit_id] = raw_avail.benefit_name
             raw_results[benefit_id] = raw_avail
-            avail = _apply_slot_filter(raw_avail, self.slot_filter)
+            avail = _apply_slot_filter(raw_avail, self.slot_filter, zone_id=zone_id)
             results[benefit_id] = avail
 
             bid_key = str(benefit_id)
@@ -678,24 +749,66 @@ class CutsCoordinator(_BasePFCoordinator[dict[int, BenefitAvailability]]):
                 }
             )
 
-        for payload in new_events:
-            self.hass.bus.async_fire(EVENT_SLOT_AVAILABLE, payload)
+        if self.enable_alerts:
+            for payload in new_events:
+                self.hass.bus.async_fire(EVENT_SLOT_AVAILABLE, payload)
 
-        # Evaluate active temporary watches against latest raw availability
+        # Evaluate active autonomous watches against shared raw availability (zero LLM)
         if self._watches is not None and not recovering_from_error:
-            next_bk_any = self._next_member_booking_start(None, bookings, now_local)
-            watch_events = await self._watches.async_evaluate(
-                raw_results,
-                now_local=now_local,
-                now_utc=now_utc,
-                club_name=self.studio_name,
-                entry_id=self.config_entry.entry_id if self.config_entry else None,
-                next_booking_start=next_bk_any,
+            await self._async_evaluate_watches(
+                raw_results, now_local=now_local, now_utc=now_utc
             )
-            for payload in watch_events:
-                self.hass.bus.async_fire(EVENT_WATCH_MATCHED, payload)
 
         return results
+
+    async def _async_evaluate_watches(
+        self,
+        raw_results: dict[int, BenefitAvailability],
+        *,
+        now_local: datetime,
+        now_utc: datetime,
+    ) -> None:
+        if self._watches is None:
+            return
+        bookings = self._member_booked_windows()
+        next_bk_any = self._next_member_booking_start(None, bookings, now_local)
+        poll_mins = self.refresh_adaptive_interval(now_local)
+        next_check = now_utc + timedelta(minutes=poll_mins)
+        opts = self.config_entry.options if self.config_entry else {}
+        allow_auto = bool(
+            self.client.is_member_mode
+            and opts.get(CONF_ALLOW_AUTO_BOOKING, False)
+        )
+        allow_cont = bool(
+            self.client.is_member_mode
+            and opts.get(CONF_ALLOW_CONTINGENT_BOOKING, False)
+        )
+        reconcile_cb = (
+            (lambda: self.client.async_get_bookings_detailed(zone_id=self.zone_id))
+            if self.client.is_member_mode
+            else None
+        )
+        watch_events = await self._watches.async_evaluate(
+            raw_results,
+            now_local=now_local,
+            now_utc=now_utc,
+            club_name=self.studio_name,
+            entry_id=self.config_entry.entry_id if self.config_entry else None,
+            next_booking_start=next_bk_any,
+            next_check_at=next_check,
+            allow_auto_booking=allow_auto,
+            allow_contingent_booking=allow_cont,
+            auto_book_callback=self._auto_book_callback,
+            reconcile_bookings=reconcile_cb,
+        )
+        # Recompute adaptive interval after evaluation (e.g. if a watch just booked/expired)
+        self.refresh_adaptive_interval(now_local)
+        if self.enable_alerts:
+            for ev in watch_events:
+                if "event_type" in ev and "payload" in ev:
+                    self.hass.bus.async_fire(ev["event_type"], ev["payload"])
+                else:
+                    self.hass.bus.async_fire(EVENT_WATCH_MATCHED, ev)
 
 
 class CoursesCoordinator(_BasePFCoordinator[list[CourseSession]]):
@@ -783,9 +896,28 @@ class PlanetFitnessRuntimeData:
             and self.club.config_entry.options.get(CONF_ALLOW_BOOKING_WRITES, False)
         )
 
+    @property
+    def allow_auto_booking(self) -> bool:
+        return bool(
+            self.is_member_mode
+            and self.club.config_entry is not None
+            and self.club.config_entry.options.get(CONF_ALLOW_AUTO_BOOKING, False)
+        )
+
+    @property
+    def allow_contingent_booking(self) -> bool:
+        return bool(
+            self.is_member_mode
+            and self.club.config_entry is not None
+            and self.club.config_entry.options.get(CONF_ALLOW_CONTINGENT_BOOKING, False)
+        )
+
 
 def _apply_slot_filter(
-    avail: BenefitAvailability, slot_filter: SlotFilter
+    avail: BenefitAvailability,
+    slot_filter: SlotFilter,
+    *,
+    zone_id: str | None = None,
 ) -> BenefitAvailability:
     """Filter PF Cuts slots by weekday and local time window without losing raw count."""
     total_raw = len(avail.slots)
@@ -795,7 +927,9 @@ def _apply_slot_filter(
             total_unfiltered_slots=total_raw,
             active_filter=slot_filter.as_dict(),
         )
-    filtered = tuple(s for s in avail.slots if slot_filter.matches(s))
+    filtered = tuple(
+        s for s in avail.slots if slot_filter.matches(s, zone_id=zone_id)
+    )
     status = avail.status
     if filtered:
         status = SlotAvailabilityStatus.AVAILABLE

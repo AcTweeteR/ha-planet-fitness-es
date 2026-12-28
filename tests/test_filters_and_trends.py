@@ -160,7 +160,7 @@ async def test_filtered_coordinator_events_service_and_v1_to_v2_migration(
     entry.add_to_hass(hass)
 
     assert await async_migrate_entry(hass, entry) is True
-    assert entry.version == 3
+    assert entry.version == 4
     assert entry.options[CONF_CUTS_WEEKDAYS] == list(ALL_WEEKDAYS)
     assert entry.options[CONF_CUTS_TIME_FROM] == DEFAULT_CUTS_TIME_FROM
     assert entry.options[CONF_CUTS_TIME_TO] == DEFAULT_CUTS_TIME_TO

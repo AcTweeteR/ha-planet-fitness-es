@@ -41,22 +41,56 @@ action:
         Portal oficial: {{ trigger.event.data.booking_url }}
 ```
 
-## 2. Búsquedas temporales deduplicadas (`create_watch` + `planet_fitness_es_watch_matched`)
+## 2. Búsquedas autónomas persistentes en HAOS (0 consumo periódico de IA)
 
-Permite crear avisos con fecha límite y caducidad automática sin crear automatizaciones permanentes adicionales:
+La integración ejecuta toda la vigilancia de disponibilidad localmente en Home Assistant OS mediante `create_watch` y el coordinador compartido (hasta 10 búsquedas sobre el mismo club/servicio comparten **una sola consulta HTTP** por ciclo, con frecuencia adaptativa `15 / 10 / 5 min`).
+
+Modalidades disponibles:
+- `notify_only`: avisa cuando aparecen huecos compatibles.
+- `notify_and_select`: presenta opciones numeradas (`1..N`) congeladas en un contexto persistente y permite elegir respondiendo localmente (`handle_reply`, 0 llamadas a IA).
+- `auto_book`: reserva automáticamente una única cita compatible si existe autorización anticipada explícita (`authorize_auto_book: true`) y `allow_auto_booking` está activado en Opciones.
+- `better_slot`: busca turnos anteriores a tu próxima reserva y propone alternativas sin cancelar automáticamente la reserva existente.
 
 ```yaml
 action: planet_fitness_es.create_watch
 data:
-  label: "Corte antes del viernes por la tarde"
+  label: "Corte por la tarde"
+  start_date: "2027-01-15"
   end_date: "2027-01-15"
-  time_from: "17:00"
-  time_to: "21:00"
-  before_next_booking: true
-  ttl_hours: 72
+  time_from: "16:00"
+  time_to: "18:00"
+  match_mode: full
+  mode: notify_and_select
+  preference: earliest
+  requester_id: "usuario_autorizado"
+  chat_id: "chat_familiar"
 ```
 
-Cuando aparezca un turno compatible, la integración dispara el evento `planet_fitness_es_watch_matched` con `watch_id`, `label`, `service_name`, `start`, `slots_count` y `booking_url`.
+### Envío automático de avisos sin invocar ningún modelo de IA
+
+Todos los eventos `planet_fitness_es_watch_matched`, `planet_fitness_es_watch_booked`, `planet_fitness_es_watch_action_required`, `planet_fitness_es_watch_unknown_result` y `planet_fitness_es_watch_expired` incluyen `message_text` ya redactado localmente en Python:
+
+```yaml
+alias: "Planet Fitness · Avisos autónomos de búsquedas (0 IA)"
+mode: queued
+trigger:
+  - platform: event
+    event_type:
+      - planet_fitness_es_watch_matched
+      - planet_fitness_es_watch_booked
+      - planet_fitness_es_watch_action_required
+      - planet_fitness_es_watch_unknown_result
+      - planet_fitness_es_watch_expired
+action:
+  - action: persistent_notification.create
+    data:
+      title: "Planet Fitness · {{ trigger.event.data.label | default('Búsqueda') }}"
+      message: "{{ trigger.event.data.message_text }}"
+```
+
+### Respuesta determinista local (`handle_reply`, 0 IA)
+
+En automatizaciones de mensajería, llama primero a `planet_fitness_es.handle_reply` pasando `text`, la identidad verificada del remitente (`requester_id`), `chat_id` y `message_id`. Si `handled` es `true`, responde con `reply_message` (cuando exista) y detén la automatización sin invocar al asistente de IA; si es `false`, deja pasar el mensaje normalmente.
 
 ## 3. Flujo seguro de confirmación en dos pasos para asistentes (voz / mensajería)
 

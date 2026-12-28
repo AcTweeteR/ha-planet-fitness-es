@@ -1046,7 +1046,7 @@ async def test_migration_v2_to_v3_preserves_all_settings(hass: HomeAssistant) ->
     entry.add_to_hass(hass)
 
     assert await async_migrate_entry(hass, entry) is True
-    assert entry.version == 3
+    assert entry.version == 4
     assert entry.options[CONF_CUTS_WEEKDAYS] == ["mon", "wed"]
     assert entry.options[CONF_ALLOW_BOOKING_WRITES] is True
     assert entry.options[CONF_ALERT_MODE] == ALERT_MODE_PREFERRED
@@ -1202,9 +1202,9 @@ async def test_isolated_sessions_offline_close_and_lab_rollback(
         assert created_jars[0] is not created_jars[1]
         assert isinstance(created_jars[0], aiohttp.CookieJar)
 
-    # 3. Simulated lab rollback: entry migrated to v3 must be rejected cleanly if loaded by older version
-    e_v4 = MockConfigEntry(domain=DOMAIN, version=4, data={})
-    assert await async_migrate_entry(hass, e_v4) is False
+    # 3. Simulated lab rollback: entry migrated to future version must be rejected cleanly
+    e_future = MockConfigEntry(domain=DOMAIN, version=99, data={})
+    assert await async_migrate_entry(hass, e_future) is False
 
 
 @pytest.mark.asyncio

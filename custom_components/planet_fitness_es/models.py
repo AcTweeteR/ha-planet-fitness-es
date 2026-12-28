@@ -94,6 +94,51 @@ class CancellationPolicyStatus(StrEnum):
     COMMUNICATION_ERROR = "communication_error"
 
 
+class WatchMode(StrEnum):
+    """Autonomous availability watch operating modes."""
+
+    NOTIFY_ONLY = "notify_only"
+    NOTIFY_AND_SELECT = "notify_and_select"
+    AUTO_BOOK = "auto_book"
+    BETTER_SLOT = "better_slot"
+
+
+class WatchStatus(StrEnum):
+    """Lifecycle states of an autonomous availability watch."""
+
+    ACTIVE = "active"
+    PAUSED = "paused"
+    WAITING_FOR_AVAILABILITY = "waiting_for_availability"
+    MATCHES_FOUND = "matches_found"
+    AWAITING_SELECTION = "awaiting_selection"
+    AWAITING_CONFIRMATION = "awaiting_confirmation"
+    BOOKING_IN_PROGRESS = "booking_in_progress"
+    BOOKED = "booked"
+    EXPIRED = "expired"
+    CANCELED = "canceled"
+    TEMPORARILY_UNAVAILABLE = "temporarily_unavailable"
+    ACTION_REQUIRED = "action_required"
+    UNKNOWN_RESULT = "unknown_result"
+    FAILED = "failed"
+
+
+class SelectionPreference(StrEnum):
+    """Deterministic slot selection strategy when multiple slots match."""
+
+    EARLIEST = "earliest"
+    LATEST = "latest"
+    NEAREST_TIME = "nearest_time"
+    BEFORE_NEXT_BOOKING = "before_next_booking"
+    ANY = "any"
+
+
+SLOT_MATCH_MODE_FULL = "full"
+SLOT_MATCH_MODE_START_ONLY = "start_only"
+SLOT_MATCH_MODES: frozenset[str] = frozenset(
+    {SLOT_MATCH_MODE_FULL, SLOT_MATCH_MODE_START_ONLY}
+)
+
+
 def normalize_text(value: str | None) -> str:
     """Normalize Unicode accents, case, and whitespace for reliable comparisons."""
     if not value:
@@ -161,6 +206,21 @@ def parse_hhmm_strict(raw: str) -> time | None:
     if not (0 <= hour <= 23 and 0 <= minute <= 59):
         return None
     return time(hour, minute)
+
+
+def parse_hhmm_minutes(raw: str) -> int | None:
+    """Parse HH:MM (including 24:00) into minutes since midnight [0..1440]."""
+    if not isinstance(raw, str):
+        return None
+    match = _HHMM_RE.fullmatch(raw.strip())
+    if not match:
+        return None
+    hour, minute = int(match.group(1)), int(match.group(2))
+    if hour == 24 and minute == 0:
+        return 24 * 60
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    return hour * 60 + minute
 
 
 def parse_zone(zone_id: str | None) -> ZoneInfo:
@@ -365,11 +425,18 @@ class AppointmentSlot:
 
 @dataclass(frozen=True)
 class SlotFilter:
-    """Weekday and local time-of-day filter for PF Cuts slots and alerts."""
+    """Weekday and local time-of-day filter for PF Cuts slots and alerts.
+
+    By default (match_mode='full'), both slot start AND slot end must fit inside
+    [time_from, time_to] in the club's local timezone (e.g. for 16:00-18:00,
+    17:40-18:00 matches, while 17:50-18:10 and 18:00-18:20 are rejected).
+    Use match_mode='start_only' only when explicitly requested by the user.
+    """
 
     weekdays: tuple[str, ...] = ALL_WEEKDAYS
     time_from: str = DEFAULT_CUTS_TIME_FROM
     time_to: str = DEFAULT_CUTS_TIME_TO
+    match_mode: str = SLOT_MATCH_MODE_FULL
 
     @property
     def is_active(self) -> bool:
@@ -377,20 +444,81 @@ class SlotFilter:
             set(self.weekdays) != set(ALL_WEEKDAYS)
             or self.time_from != DEFAULT_CUTS_TIME_FROM
             or self.time_to != DEFAULT_CUTS_TIME_TO
+            or self.match_mode != SLOT_MATCH_MODE_FULL
         )
 
     @property
     def signature(self) -> str:
-        return f"{','.join(sorted(self.weekdays))}|{self.time_from}|{self.time_to}"
+        return (
+            f"{','.join(sorted(self.weekdays))}|{self.time_from}|{self.time_to}|"
+            f"{self.match_mode}"
+        )
 
-    def matches(self, slot: AppointmentSlot) -> bool:
-        day_code = ALL_WEEKDAYS[slot.start.weekday()]
+    def matches(self, slot: AppointmentSlot, zone_id: str | None = None) -> bool:
+        if slot.end.astimezone(UTC) <= slot.start.astimezone(UTC):
+            return False
+        tz = parse_zone(zone_id) if zone_id else slot.start.tzinfo
+        start_local = slot.start.astimezone(tz) if tz is not None else slot.start
+        end_local = slot.end.astimezone(tz) if tz is not None else slot.end
+
+        day_code = ALL_WEEKDAYS[start_local.weekday()]
         if day_code not in self.weekdays:
             return False
-        t_from = parse_hhmm_strict(self.time_from) or time(0, 0)
-        t_to = parse_hhmm_strict(self.time_to) or time(23, 59)
-        slot_t = slot.start.time().replace(second=0, microsecond=0)
-        return t_from <= slot_t <= t_to
+
+        from_min = parse_hhmm_minutes(self.time_from)
+        to_min = parse_hhmm_minutes(self.time_to)
+        if from_min is None:
+            from_min = 0
+        if to_min is None:
+            to_min = 23 * 60 + 59
+        # Treat default '23:59' as end of day (24:00) so 23:40-00:00 fits full-day filter
+        effective_to = (
+            24 * 60
+            if self.time_to == DEFAULT_CUTS_TIME_TO and from_min <= to_min
+            else to_min
+        )
+
+        start_sec = (
+            start_local.hour * 3600 + start_local.minute * 60 + start_local.second
+        )
+        from_sec = from_min * 60
+        to_sec = effective_to * 60
+
+        if self.match_mode == SLOT_MATCH_MODE_START_ONLY:
+            if from_sec <= to_sec:
+                return from_sec <= start_sec <= to_sec
+            return start_sec >= from_sec or start_sec <= to_sec
+
+        # Full containment check (default): both start AND end must fit in the window
+        duration_sec = int(
+            (slot.end.astimezone(UTC) - slot.start.astimezone(UTC)).total_seconds()
+        )
+        if from_sec <= to_sec:
+            if end_local.date() > start_local.date():
+                if (
+                    (end_local.date() - start_local.date()).days == 1
+                    and end_local.hour == 0
+                    and end_local.minute == 0
+                    and end_local.second == 0
+                ):
+                    end_sec = 24 * 3600
+                else:
+                    return False
+            else:
+                end_sec = (
+                    end_local.hour * 3600 + end_local.minute * 60 + end_local.second
+                )
+            return from_sec <= start_sec and end_sec <= to_sec
+
+        # Overnight window (from_sec > to_sec, e.g. 22:00..02:00)
+        window_sec = (24 * 3600 - from_sec) + to_sec
+        if start_sec >= from_sec:
+            offset_sec = start_sec - from_sec
+        elif start_sec <= to_sec:
+            offset_sec = (24 * 3600 - from_sec) + start_sec
+        else:
+            return False
+        return offset_sec + duration_sec <= window_sec
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -398,6 +526,7 @@ class SlotFilter:
             "weekdays": list(self.weekdays),
             "time_from": self.time_from,
             "time_to": self.time_to,
+            "match_mode": self.match_mode,
         }
 
 
@@ -519,6 +648,39 @@ class MemberBooking:
     status: str = "UNKNOWN"
     booking_status: BookingStatus = BookingStatus.UNKNOWN
     cancelable: bool | None = None
+
+
+@dataclass(frozen=True)
+class BookingsFetchResult:
+    """Immutable per-call bookings payload preserving completeness and raw IDs.
+
+    Prevents shared mutable state races and guarantees malformed/partial records
+    never cause a missing booking to be misread as a confirmed cancellation.
+    """
+
+    bookings: tuple[MemberBooking, ...]
+    raw_booking_ids: frozenset[str] = frozenset()
+    raw_numeric_ids: frozenset[int] = frozenset()
+    skipped_records: int = 0
+    truncated: bool = False
+
+    @property
+    def complete(self) -> bool:
+        """True only when every returned record parsed cleanly without pagination truncation."""
+        return not self.truncated and self.skipped_records == 0
+
+    def contains_id(self, booking_id: str | None, numeric_id: int | None = None) -> bool:
+        """Check whether an ID appeared in the raw response (case-insensitive) even if malformed."""
+        norm_bid = booking_id.strip().lower() if booking_id else None
+        if norm_bid and norm_bid in self.raw_booking_ids:
+            return True
+        if numeric_id is not None and numeric_id in self.raw_numeric_ids:
+            return True
+        return any(
+            (norm_bid and b.booking_id.strip().lower() == norm_bid)
+            or (numeric_id is not None and b.numeric_id == numeric_id)
+            for b in self.bookings
+        )
 
 
 @dataclass(frozen=True)
