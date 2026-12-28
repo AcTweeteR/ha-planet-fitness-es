@@ -757,7 +757,7 @@ class CutsCoordinator(_BasePFCoordinator[dict[int, BenefitAvailability]]):
                 self.hass.bus.async_fire(EVENT_SLOT_AVAILABLE, payload)
 
         # Evaluate active autonomous watches against shared raw availability (zero LLM)
-        if self._watches is not None and not recovering_from_error:
+        if self._watches is not None:
             await self._async_evaluate_watches(
                 raw_results, now_local=now_local, now_utc=now_utc
             )

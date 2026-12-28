@@ -138,6 +138,7 @@ async def async_setup_entry(
         email=entry.data.get(CONF_EMAIL) if member_mode else None,
         password=entry.data.get(CONF_PASSWORD) if member_mode else None,
         owns_session=False,
+        expected_account_hash=(entry.data.get(CONF_ACCOUNT_HASH) or "") if member_mode else None,
     )
 
     club = ClubCoordinator(hass, entry, client)
@@ -224,6 +225,8 @@ async def async_unload_entry(
     hass: HomeAssistant, entry: PlanetFitnessConfigEntry
 ) -> bool:
     """Unload a Planet Fitness España config entry cleanly and close its session."""
+    if hasattr(entry, "runtime_data") and entry.runtime_data is not None:
+        entry.runtime_data.watches.closing = True
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
         if hasattr(entry, "runtime_data") and entry.runtime_data is not None:

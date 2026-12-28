@@ -2,6 +2,13 @@
 
 Todos los cambios relevantes de este proyecto se documentan en este archivo siguiendo [Versionado Semántico](https://semver.org/lang/es/).
 
+## [0.6.1] — Barrera de despacho único, verificación de identidad del socio y evidencia estricta de precios y ofertas
+
+### Correcciones críticas (P0 / P1)
+- **Barrera transaccional unificada de despacho único (`services.py`, `watches.py`, `__init__.py`)**: unifica en `_journaled` y `_dispatch_gate` todas las rutas de escritura (reservas directas de citas, clases, cancelaciones, selecciones de oferta y `auto_book`) bajo bloqueo de cuenta (`account_hash`), persistiendo `direct_pending` y `recent_writes` antes de escribir con comprobación real en disco; evita que una lista vacía tras enviar una reserva se interprete como rechazo, preserva el bloqueo tras recargar la integración, marca `watches.closing = True` al descargar la entrada y reintenta la reconciliación de solo lectura con retroceso exponencial sobre reservas pendientes y directas.
+- **Verificación estricta de identidad de socio y evidencia del proveedor (`api.py`, `models.py`, `__init__.py`)**: verifica `/v1/me/info` frente a `expected_account_hash` (compartido y cacheado hasta re-login) antes de escrituras y reconciliación; endurece `_parse_pricing_info` para no asumir que `MEMBER_ONLY` sin importe explícito ni `consumesContingent: false` demuestra gratuidad o uso ilimitado; rechaza identificadores no positivos/contradictorios, listas de recursos malformadas y turnos sin `bookable: true` explícito como candidatos reservables (conservando los informativos en solo lectura).
+- **Endurecimiento de ofertas, notificaciones obsoletas y parser conversacional (`watches.py`, `services.py`, `reply_parser.py`, `coordinator.py`)**: valida la pertenencia y coherencia completa de cada `SelectionContext` frente al horario, zona horaria y claves de turno; caduca automáticamente notificaciones `watch_matched` obsoletas tras pausas, cancelaciones o desaparición de huecos; reevalúa búsquedas también al recuperarse de errores de red y elimina palabras cortas propensas a falsos positivos (`no`, `espera`, `otra`, `paso`, `cancela`, `pausa`, `reanuda`, `más …`) del parser determinista.
+
 ## [0.6.0] — Blindaje de reconciliación, referencias inmutables de oferta, matriz maestra de permisos y cola persistente de avisos
 
 ### Correcciones críticas (P0 / P1)

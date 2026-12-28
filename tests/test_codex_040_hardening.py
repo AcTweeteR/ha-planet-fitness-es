@@ -440,12 +440,24 @@ def test_codex_phase4_strict_pricing_and_no_lossy_rounding() -> None:
         == CostClassification.UNKNOWN
     )
 
-    # Verified live Planet Fitness España payload -> INCLUDED_IN_MEMBERSHIP
-    live_pf = _parse_pricing_info(
+    # Membership and contingent evidence do not imply a known monetary cost.
+    missing_price = _parse_pricing_info(
         {
             "state": "MEMBER_ONLY",
             "money": None,
             "priceAndTaxInformation": None,
+            "usable": True,
+        },
+        booking_option_type="USAGE_REQUIRES_CONTINGENT",
+    )
+    assert missing_price.classification == CostClassification.UNKNOWN
+    assert missing_price.amount is None
+    assert missing_price.consumes_contingent is True
+    assert missing_price.is_bookable_cost_known is False
+    live_pf = _parse_pricing_info(
+        {
+            "state": "MEMBER_ONLY",
+            "money": {"amount": "0.00", "currency": "EUR"},
             "usable": True,
         },
         booking_option_type="USAGE_REQUIRES_CONTINGENT",

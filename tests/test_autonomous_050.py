@@ -1234,13 +1234,7 @@ async def test_e2e_h_i_j_k_restart_recovery_unexpected_cost_contingent_and_unkno
 async def test_phase17_18_24h_7d_zero_ai_simulation_and_shared_http_scaling(
     hass: HomeAssistant,
 ) -> None:
-    """Proves: 0 AI calls across 24h & 7d, adaptive polling intervals, and 10 watches share 1 HTTP fetch."""
-    ai_calls = 0
-
-    def _ai_spy(*args: Any, **kwargs: Any) -> None:
-        nonlocal ai_calls
-        ai_calls += 1
-
+    """Check watch expiry and high-level availability calls shared by up to 10 watches."""
     # 1. Verify adaptive polling tiers & 7-day simulated clock expiry with 0 AI calls
     start_utc = datetime(2027, 1, 1, 9, 0, tzinfo=UTC)
     start_local = start_utc.astimezone(TZ_MADRID)
@@ -1299,32 +1293,50 @@ async def test_phase17_18_24h_7d_zero_ai_simulation_and_shared_http_scaling(
         == ADAPTIVE_POLL_NEAR_MINUTES
     )
 
-    # Simulate 7 full days of hourly/periodic evaluations with empty availability -> 0 AI calls, exact expiry!
+    # The local engine must make no service calls, including to unregistered AI services.
     expired_ids: list[str] = []
     cursor = start_utc
     end_sim = start_utc + timedelta(days=7)
-    while cursor <= end_sim:
-        evs = await wm.async_evaluate(
-            {DEMO_BENEFIT_MEN_ID: make_availability(slots=())},
-            now_local=cursor.astimezone(TZ_MADRID),
-            now_utc=cursor,
-            club_name=DEMO_STUDIO_NAME,
-            entry_id="entry-sim-clock",
-        )
-        expired_ids.extend(
-            ev["payload"]["watch_id"]
-            for ev in evs
-            if ev["event_type"] == EVENT_WATCH_EXPIRED
-        )
-        cursor += timedelta(hours=6)
-
+    evaluations = 0
+    with patch.object(
+        type(hass.services), "async_call", side_effect=AssertionError("Unexpected HA service call")
+    ) as service_calls:
+        while cursor < end_sim:
+            local = cursor.astimezone(TZ_MADRID)
+            evs = await wm.async_evaluate(
+                {DEMO_BENEFIT_MEN_ID: make_availability(slots=())},
+                now_local=local,
+                now_utc=cursor,
+                club_name=DEMO_STUDIO_NAME,
+                entry_id="entry-sim-clock",
+            )
+            evaluations += 1
+            expired_ids.extend(
+                ev["payload"]["watch_id"]
+                for ev in evs
+                if ev["event_type"] == EVENT_WATCH_EXPIRED
+            )
+            interval = wm.recommended_poll_interval_minutes(local, default_interval=10)
+            assert interval in (5, 10, 15)
+            cursor += timedelta(minutes=interval)
+        service_calls.assert_not_called()
+    assert evaluations >= 7 * 24 * 4
     assert w_near.watch_id in expired_ids
     assert w_mid.watch_id in expired_ids
     assert w_far.watch_id not in expired_ids  # Jan 12 is still active!
-    assert ai_calls == 0
     await wm.async_remove_storage()
 
-    # 2. Prove 1, 3, 5, and 10 active watches for the same club/service share ONE HTTP fetch per poll!
+    # 2. Measure shared client calls. Transport requests are measured in the 0.6 suite.
+    from homeassistant.const import EVENT_CALL_SERVICE
+    from homeassistant.core import callback
+
+    domains: set[str] = set()
+
+    @callback
+    def _record_domain(event: Event) -> None:
+        domains.add(str(event.data["domain"]).lower())
+
+    unsubscribe = hass.bus.async_listen(EVENT_CALL_SERVICE, _record_domain)
     target_day = date.today() + timedelta(days=2)
     client = build_mock_client(member_mode=True, slots=(), bookings=[])
     entry = _member_entry(allow_writes=False, allow_auto=False)
@@ -1365,7 +1377,7 @@ async def test_phase17_18_24h_7d_zero_ai_simulation_and_shared_http_scaling(
             await hass.async_block_till_done()
             counts_per_poll[n_watches] = client.async_get_benefit_availability.await_count
 
-        # Exact O(1) HTTP scaling: 10 watches perform the EXACT SAME 1 availability call as 0 watches!
+        # One availability call for each poll, independently of watch count.
         assert counts_per_poll == {0: 1, 1: 1, 3: 1, 5: 1, 10: 1}
 
         # Verify ActiveWatchesSensor + pause/resume/authorize/revoke/cancel_all/history services
@@ -1412,7 +1424,13 @@ async def test_phase17_18_24h_7d_zero_ai_simulation_and_shared_http_scaling(
             DOMAIN, SERVICE_CANCEL_ALL_WATCHES, {}, blocking=True, return_response=True
         )
         assert canceled["canceled_count"] == 10
-        assert ai_calls == 0
+        await hass.async_block_till_done()
+        unsubscribe()
+        assert DOMAIN in domains
+        assert not any(
+            key in domain for domain in domains
+            for key in ("conversation", "openai", "gemini", "groq", "llm", "ai_task")
+        )
 
 
 @pytest.mark.asyncio
