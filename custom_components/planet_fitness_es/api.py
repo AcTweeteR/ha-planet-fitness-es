@@ -46,6 +46,7 @@ from .models import (
     AttendanceSummary,
     BenefitAvailability,
     BenefitSummary,
+    BookingsFetchResult,
     BookingStatus,
     CancellationPolicyStatus,
     CancellationRule,
@@ -214,8 +215,12 @@ def _parse_pricing_info(
     )
     if (
         state in _CONTINGENT_BOOKING_STATES
-        or booking_info.get("contingent")
-        or booking_info.get("requiresContingent")
+        or bool(booking_info.get("contingent"))
+        or bool(booking_info.get("requiresContingent"))
+        or bool(booking_info.get("usageRequiresContingent"))
+        or bool(booking_info.get("consumesContingent"))
+        or bool(booking_info.get("contingentUsage"))
+        or bool(booking_info.get("voucherRequired"))
     ):
         consumes_contingent = True
 
@@ -349,6 +354,9 @@ class PlanetFitnessClient:
         ] = {}
         self.request_count: int = 0
         self.last_bookings_truncated: bool = False
+        self._inflight_availability: dict[
+            tuple[int, int, date, int], asyncio.Task[BenefitAvailability]
+        ] = {}
 
     @property
     def is_member_mode(self) -> bool:
@@ -847,13 +855,64 @@ class PlanetFitnessClient:
         studio_detail: StudioDetail | None = None,
         benefit_name: str | None = None,
         start_day: date | None = None,
+        bypass_coalesce: bool = False,
     ) -> BenefitAvailability:
         """Query PF Cuts / appointment availability chunked to <=7-day provider windows."""
         zone_id = studio_detail.zone_id if studio_detail else DEFAULT_TIMEZONE
         tz = parse_zone(zone_id)
         now = datetime.now(tz)
         first_day = start_day or now.date()
-        last_day = first_day + timedelta(days=max(1, horizon_days) - 1)
+        eff_horizon = max(1, horizon_days)
+        if bypass_coalesce:
+            return await self._fetch_benefit_availability_uncached(
+                studio_id,
+                benefit_id,
+                horizon_days=eff_horizon,
+                studio_detail=studio_detail,
+                benefit_name=benefit_name,
+                first_day=first_day,
+                zone_id=zone_id,
+                now=now,
+            )
+        coalesce_key = (studio_id, benefit_id, first_day, eff_horizon)
+        existing_task = self._inflight_availability.get(coalesce_key)
+        if existing_task is not None and not existing_task.done():
+            return await asyncio.shield(existing_task)
+
+        async def _run_fetch() -> BenefitAvailability:
+            return await self._fetch_benefit_availability_uncached(
+                studio_id,
+                benefit_id,
+                horizon_days=eff_horizon,
+                studio_detail=studio_detail,
+                benefit_name=benefit_name,
+                first_day=first_day,
+                zone_id=zone_id,
+                now=now,
+            )
+
+        task = asyncio.create_task(_run_fetch())
+        self._inflight_availability[coalesce_key] = task
+        try:
+            return await asyncio.shield(task)
+        finally:
+            if self._inflight_availability.get(coalesce_key) is task:
+                self._inflight_availability.pop(coalesce_key, None)
+
+    async def _fetch_benefit_availability_uncached(
+        self,
+        studio_id: int,
+        benefit_id: int,
+        *,
+        horizon_days: int,
+        studio_detail: StudioDetail | None,
+        benefit_name: str | None,
+        first_day: date,
+        zone_id: str,
+        now: datetime,
+    ) -> BenefitAvailability:
+        """Fetch availability chunked to <=7-day provider windows."""
+        last_day = first_day + timedelta(days=horizon_days - 1)
 
         prefix = "/nox/v4" if self.is_member_mode else "/nox/public/v4"
         path = f"{prefix}/bookable-items/single-appointment-benefit/{benefit_id}"
@@ -893,10 +952,17 @@ class PlanetFitnessClient:
             if isinstance(payload.get("duration"), int):
                 duration_minutes = payload["duration"]
             booking_info = payload.get("bookingInfo")
+            raw_opt_type = (
+                str(payload["benefitBookingOptionType"])
+                if payload.get("benefitBookingOptionType")
+                else None
+            )
             if isinstance(booking_info, dict):
                 if isinstance(booking_info.get("usable"), bool):
                     usable = booking_info["usable"]
-                chunk_pricing = _parse_pricing_info(booking_info)
+                chunk_pricing = _parse_pricing_info(
+                    booking_info, booking_option_type=raw_opt_type
+                )
                 if pricing is None:
                     pricing = chunk_pricing
                 elif chunk_pricing != pricing:
@@ -1390,14 +1456,19 @@ class PlanetFitnessClient:
     # Member bookings ("Mis reservas") & authorized writes
     # ------------------------------------------------------------------
 
-    async def async_get_bookings(
+    async def async_get_bookings_detailed(
         self,
         *,
         limit: int = 100,
         zone_id: str = DEFAULT_TIMEZONE,
         include_canceled: bool = False,
-    ) -> list[MemberBooking]:
-        """Fetch upcoming member reservations from Mis reservas."""
+    ) -> BookingsFetchResult:
+        """Fetch member bookings returning immutable completeness & raw ID evidence.
+
+        Never drops raw IDs when a record is missing required fields (e.g. endDateTime),
+        never uses shared mutable flags across concurrent callers, and marks the result
+        incomplete if any record is malformed or pagination indicates truncation.
+        """
         data = await self._request_json(
             "GET",
             "/v1/aggregated/calendaritems/current",
@@ -1412,33 +1483,78 @@ class PlanetFitnessClient:
                 params={"limit": str(limit)},
                 require_auth=True,
             )
-        if not isinstance(data, list):
+
+        truncated = False
+        raw_items: Any = data
+        if isinstance(data, dict):
+            # Handle paginated envelopes gracefully and detect truncation
+            for list_key in ("content", "items", "data", "results"):
+                if isinstance(data.get(list_key), list):
+                    raw_items = data[list_key]
+                    break
+            else:
+                raise PlanetFitnessUnexpectedResponseError(
+                    "Bookings payload dict does not contain a recognizable list"
+                )
+            if (
+                data.get("last") is False
+                or data.get("hasNext") is True
+                or data.get("hasMore") is True
+                or data.get("nextPage") is not None
+                or data.get("nextCursor") is not None
+                or data.get("nextToken") is not None
+                or (
+                    isinstance(data.get("totalElements"), int)
+                    and data["totalElements"] > len(raw_items)
+                )
+            ):
+                truncated = True
+        elif not isinstance(data, list):
             raise PlanetFitnessUnexpectedResponseError("Bookings payload is not a list")
 
-        self.last_bookings_truncated = len(data) >= limit
+        if len(raw_items) >= limit:
+            truncated = True
+
+        self.last_bookings_truncated = truncated
         bookings: list[MemberBooking] = []
-        for item in data:
+        raw_booking_ids: set[str] = set()
+        raw_numeric_ids: set[int] = set()
+        skipped_records = 0
+
+        for item in raw_items:
             if not isinstance(item, dict):
+                skipped_records += 1
                 continue
-            item_type = str(item.get("itemType") or "APPOINTMENT")
-            if item_type == "WORKOUT":
-                continue
-            start = parse_magicline_datetime(item.get("startDateTime"), zone_id)
-            end = parse_magicline_datetime(item.get("endDateTime"), zone_id)
-            if not start or not end:
-                continue
-            raw_uuid = item.get("uuid") or item.get("id")
-            if raw_uuid is None:
-                continue
+
+            # Always preserve every raw identifier (lowercased) BEFORE validating fields
+            for str_key in ("uuid", "bookingId", "calendarItemId", "id"):
+                val = item.get(str_key)
+                if val is not None and not isinstance(val, bool) and str(val).strip():
+                    raw_booking_ids.add(str(val).strip().lower())
+
             numeric_id: int | None = None
             for id_key in ("id", "calendarItemId"):
                 raw_id = item.get(id_key)
                 if isinstance(raw_id, int) and not isinstance(raw_id, bool):
                     numeric_id = raw_id
+                    raw_numeric_ids.add(raw_id)
                     break
                 if isinstance(raw_id, str) and raw_id.strip().isdigit():
                     numeric_id = int(raw_id.strip())
+                    raw_numeric_ids.add(numeric_id)
                     break
+
+            item_type = str(item.get("itemType") or "APPOINTMENT")
+            if item_type == "WORKOUT":
+                continue
+
+            start = parse_magicline_datetime(item.get("startDateTime"), zone_id)
+            end = parse_magicline_datetime(item.get("endDateTime"), zone_id)
+            raw_uuid = item.get("uuid") or item.get("id")
+            if not start or not end or raw_uuid is None:
+                # Incomplete/malformed reservation record: never treat as vanished!
+                skipped_records += 1
+                continue
 
             # Never coerce a missing status into BOOKED; detect conflicts between customerStatus and status
             cs_raw = (
@@ -1506,7 +1622,27 @@ class PlanetFitnessClient:
                     ),
                 )
             )
-        return sorted(bookings, key=lambda b: (b.start, b.booking_id))
+        ordered = tuple(sorted(bookings, key=lambda b: (b.start, b.booking_id)))
+        return BookingsFetchResult(
+            bookings=ordered,
+            raw_booking_ids=frozenset(raw_booking_ids),
+            raw_numeric_ids=frozenset(raw_numeric_ids),
+            skipped_records=skipped_records,
+            truncated=truncated,
+        )
+
+    async def async_get_bookings(
+        self,
+        *,
+        limit: int = 100,
+        zone_id: str = DEFAULT_TIMEZONE,
+        include_canceled: bool = False,
+    ) -> list[MemberBooking]:
+        """Fetch upcoming member reservations from Mis reservas (list wrapper)."""
+        res = await self.async_get_bookings_detailed(
+            limit=limit, zone_id=zone_id, include_canceled=include_canceled
+        )
+        return list(res.bookings)
 
     async def async_get_cancellation_rule(
         self, calendar_item_id: int, zone_id: str = DEFAULT_TIMEZONE

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Final
 
 DOMAIN: Final = "planet_fitness_es"
-CONFIG_VERSION: Final = 3
+CONFIG_VERSION: Final = 4
 
 PORTAL_BASE_URL: Final = "https://miembro.planetfitness.es"
 PORTAL_ALLOWED_HOST: Final = "miembro.planetfitness.es"
@@ -45,6 +45,10 @@ CONF_ALERT_COOLDOWN_MINUTES: Final = "alert_cooldown_minutes"
 CONF_ALERT_MAX_DAYS: Final = "alert_max_days"
 CONF_ALERT_GROUP_SLOTS: Final = "alert_group_slots"
 CONF_ALLOW_BOOKING_WRITES: Final = "allow_booking_writes"
+CONF_ALLOW_AUTO_BOOKING: Final = "allow_auto_booking"
+CONF_ALLOW_CONTINGENT_BOOKING: Final = "allow_contingent_booking"
+CONF_ADAPTIVE_POLLING: Final = "adaptive_polling"
+CONF_ENABLE_ALERTS: Final = "enable_alerts"
 CONF_ENABLE_ATTENDANCE: Final = "enable_attendance"
 
 ALL_WEEKDAYS: Final[tuple[str, ...]] = (
@@ -106,16 +110,33 @@ STATIC_CACHE_TTL_HOURS: Final = 6
 # Provider API hard limit verified against miembro.planetfitness.es v4 endpoint
 PROVIDER_MAX_RANGE_DAYS: Final = 7
 
-# Confirmation tokens and temporary watches
+# Adaptive polling intervals (minutes) when adaptive_polling is enabled
+ADAPTIVE_POLL_IDLE_MINUTES: Final = 15
+ADAPTIVE_POLL_FAR_MINUTES: Final = 15
+ADAPTIVE_POLL_MID_MINUTES: Final = 10
+ADAPTIVE_POLL_NEAR_MINUTES: Final = 5
+
+# Confirmation tokens and autonomous watches
 DEFAULT_CONFIRMATION_TTL_SECONDS: Final = 300
 MAX_CONFIRMATION_TTL_SECONDS: Final = 900
 MAX_ACTIVE_CONFIRMATIONS: Final = 50
 MAX_ACTIVE_WATCHES: Final = 10
+MAX_WATCH_HORIZON_DAYS: Final = 60
+MAX_WATCH_ACTIVITY_ENTRIES: Final = 30
+MAX_PROCESSED_MESSAGE_IDS: Final = 100
+DEFAULT_SELECTION_TTL_MINUTES: Final = 30
 MAX_PERSISTED_SLOT_KEYS: Final = 500
 
 # Events
 EVENT_SLOT_AVAILABLE: Final = f"{DOMAIN}_slot_available"
+EVENT_WATCH_CREATED: Final = f"{DOMAIN}_watch_created"
+EVENT_WATCH_UPDATED: Final = f"{DOMAIN}_watch_updated"
 EVENT_WATCH_MATCHED: Final = f"{DOMAIN}_watch_matched"
+EVENT_WATCH_BOOKED: Final = f"{DOMAIN}_watch_booked"
+EVENT_WATCH_BOOKING_FAILED: Final = f"{DOMAIN}_watch_booking_failed"
+EVENT_WATCH_ACTION_REQUIRED: Final = f"{DOMAIN}_watch_action_required"
+EVENT_WATCH_UNKNOWN_RESULT: Final = f"{DOMAIN}_watch_unknown_result"
+EVENT_WATCH_EXPIRED: Final = f"{DOMAIN}_watch_expired"
 
 # Services
 SERVICE_CHECK_AVAILABILITY: Final = "check_availability"
@@ -129,7 +150,18 @@ SERVICE_PREPARE_OPERATION: Final = "prepare_operation"
 SERVICE_EXECUTE_CONFIRMED_OPERATION: Final = "execute_confirmed_operation"
 SERVICE_CREATE_WATCH: Final = "create_watch"
 SERVICE_LIST_WATCHES: Final = "list_watches"
+SERVICE_GET_WATCH: Final = "get_watch"
+SERVICE_UPDATE_WATCH: Final = "update_watch"
+SERVICE_PAUSE_WATCH: Final = "pause_watch"
+SERVICE_RESUME_WATCH: Final = "resume_watch"
 SERVICE_CANCEL_WATCH: Final = "cancel_watch"
+SERVICE_CANCEL_ALL_WATCHES: Final = "cancel_all_watches"
+SERVICE_GET_WATCH_MATCHES: Final = "get_watch_matches"
+SERVICE_SELECT_WATCH_SLOT: Final = "select_watch_slot"
+SERVICE_AUTHORIZE_AUTO_BOOKING: Final = "authorize_auto_booking"
+SERVICE_REVOKE_AUTO_BOOKING: Final = "revoke_auto_booking"
+SERVICE_GET_WATCH_HISTORY: Final = "get_watch_history"
+SERVICE_HANDLE_REPLY: Final = "handle_reply"
 
 # Request resilience
 REQUEST_TIMEOUT_SECONDS: Final = 15
