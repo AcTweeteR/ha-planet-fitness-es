@@ -8,8 +8,14 @@ En la mayoría de los clubes de Planet Fitness España, el portal `miembro.plane
 ### ¿El porcentaje de aforo indica el número exacto de personas?
 No. El portal publica un porcentaje relativo de ocupación y, en algunos casos, un perfil horario histórico. La integración **nunca** convierte porcentajes en número de personas porque la capacidad máxima exacta del establecimiento no es pública. Las estimaciones históricas se marcan explícitamente con `is_estimate: true`.
 
-### ¿Puedo mostrar mi código QR de acceso en Home Assistant?
-No de forma oficial. El portal web `miembro.planetfitness.es` no expone ningún endpoint de pase QR para socios; la API de QR dinámico de Magicline (`GET /v1/customers/{customerId}/access-code`) está restringida a claves B2B (`x-api-key`) de operadores de gimnasios, y la aplicación oficial *Planet Fitness España II* no ofrece exportación a Apple Wallet ni Google Wallet. Para acceder físicamente al club utiliza siempre la aplicación oficial *Planet Fitness España II*.
+### ¿Puedo mostrar mi código QR de acceso en Home Assistant o Apple Watch?
+No de forma directa desde Home Assistant: el portal web `miembro.planetfitness.es` no expone ningún endpoint de pase QR para socios y la API de QR dinámico de Magicline (`GET /v1/customers/{customerId}/access-code`) está restringida a credenciales B2B de operadores. Magicline soporta tres modalidades configurables por cada gimnasio (*solo estático*, *mixto* y *solo dinámico*, incluyendo la variable de plantilla `#CódigoQR-Socio`). Si tu club opera en modo **mixto** y te entrega oficialmente un código QR estático, en iOS 27 puedes crear un pase manual en Apple Wallet (`Wallet → + → Crear un pase → Crear pase manualmente`) y mostrarlo directamente en tu Apple Watch. En modo *solo dinámico* deberás seguir usando la app oficial *Planet Fitness España II*.
+
+### ¿Las búsquedas autónomas consumen APIs de inteligencia artificial (Gemini, OpenAI, Groq)?
+**No.** El motor de búsquedas autónomas (`watches.py`), el filtrado de franjas completas, la ordenación determinista por preferencias, la caducidad en zona horaria local, el parser de respuestas cortas (`handle_reply`) y las plantillas de notificación se ejecutan 100 % en local dentro de Home Assistant OS con **0 llamadas periódicas a ningún proveedor de IA**.
+
+### ¿Qué diferencia hay entre cancelar una búsqueda y cancelar una reserva real?
+`cancel_watch` y `cancel_all_watches` solo detienen búsquedas y revocan autorizaciones anticipadas pendientes; **nunca** cancelan una cita o clase ya reservada en el club. Para cancelar una reserva real es obligatorio utilizar `cancel_booking` (o `prepare_operation` + `execute_confirmed_operation`) con verificación fail-closed de política.
 
 ### ¿Cómo paso de modo público a cuenta de socio sin duplicar entidades?
 Abre **Ajustes → Dispositivos y servicios → Planet Fitness España → ⋮ → Reconfigurar**, selecciona **Cuenta de socio**, inicia sesión y confirma tu club y servicios. La integración actualiza la entrada existente sin duplicarla y conserva tus opciones.

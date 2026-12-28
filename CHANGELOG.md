@@ -2,6 +2,20 @@
 
 Todos los cambios relevantes de este proyecto se documentan en este archivo siguiendo [Versionado Semántico](https://semver.org/lang/es/).
 
+## [0.5.0] — Vigilancia autónoma persistente en HAOS, reserva automática anticipada y selección determinista sin IA
+
+### Correcciones críticas (P0 / P1)
+- **Prevención de falsas cancelaciones confirmadas (`_do_cancel_booking`, `async_get_bookings_detailed`)**: nuevo `BookingsFetchResult` inmutable que conserva todos los identificadores en crudo (incluso en registros incompletos sin `endDateTime`), contabiliza `skipped_records`, detecta paginación/truncado y devuelve `unknown_result` ante cualquier duda tras reconciliación acotada de solo lectura.
+- **Separación estricta entre coste monetario y consumo de prestaciones (`_parse_pricing_info`, `_validate_acknowledged_price`)**: cualquier indicador de bono/contingente (`USAGE_REQUIRES_CONTINGENT`, `requiresContingent`, `voucherRequired`, etc.) exige confirmación explícita (`acknowledged_contingent=true`) aunque el importe monetario sea `0,00 EUR`.
+- **Resúmenes completos de confirmación (`prepare_operation`)**: `book_class`, `book_appointment` y `cancel_booking` muestran siempre club, servicio/clase, fecha, hora inicio-fin, duración, precio exacto y moneda, aviso de consumo de prestación, lista de espera y penalización.
+- **Franja horaria completa y caducidad en zona horaria del club (`SlotFilter`, `compute_watch_expiry`)**: por defecto (`match_mode="full"`), la cita completa (inicio y fin) debe caber dentro de la franja solicitada (con modo alternativo `start_only`, ventanas nocturnas, `Europe/Madrid`, `Atlantic/Canary` y cambio de año); las búsquedas caducan exactamente cuando deja de caber un turno válido en la zona horaria del club sin truncarse a 72 h.
+
+### Nuevas funcionalidades
+- **Búsquedas autónomas persistentes en HAOS (0 consumo periódico de IA)**: modalidades `notify_only`, `notify_and_select`, `auto_book` y `better_slot`, persistencia `Store`, recuperación segura tras reinicio durante `BOOKING_IN_PROGRESS`, preferencias deterministas (`earliest`, `latest`, `nearest_time`, `before_next_booking`, `preferred_days`) y sensor `Búsquedas activas` (`active_watches`) con historial acotado sin PII.
+- **Autorización anticipada delimitada y revocable**: vinculada a solicitante, cuenta, chat, club, servicio, fechas, franja, coste máximo, moneda, contingente y límite de 1 reserva, gobernada por permisos granulares en Opciones (`allow_booking_writes`, `allow_auto_booking`, `allow_contingent_booking`, todos desactivados por defecto).
+- **Contexto conversacional persistente y parser determinista (`handle_reply`)**: congela opciones numeradas (`1..N`), interpreta respuestas cortas en español sin invocar ningún LLM, deduplica mensajes por `message_id`, desambigua múltiples búsquedas y bloquea respuestas de remitentes no titulares.
+- **Gestión completa de búsquedas y frecuencia adaptativa**: acciones `get_watch`, `update_watch`, `pause_watch`, `resume_watch`, `cancel_all_watches`, `get_watch_matches`, `select_watch_slot`, `authorize_auto_booking`, `revoke_auto_booking`, `get_watch_history` y `handle_reply`; frecuencia adaptativa (`15 / 10 / 5 min`) y coalescencia HTTP (10 búsquedas equivalentes comparten una única petición por ciclo).
+
 ## [0.4.0] — Blindaje fail-closed, cola de avisos sin pérdida, confirmaciones únicas y aforo mejorado
 
 ### Correcciones críticas (P0 / P1)
