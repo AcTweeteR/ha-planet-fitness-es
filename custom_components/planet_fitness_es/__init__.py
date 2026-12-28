@@ -13,6 +13,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from .api import PlanetFitnessClient
+from .confirmations import ConfirmationStore
 from .const import (
     ALL_WEEKDAYS,
     CONF_ALERT_COOLDOWN_MINUTES,
@@ -51,6 +52,7 @@ from .services import (
     async_unregister_services,
     release_write_lock,
 )
+from .watches import WatchManager
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -112,7 +114,16 @@ async def async_setup_entry(
 
     club = ClubCoordinator(hass, entry, client)
     bookings = BookingsCoordinator(hass, entry, client) if member_mode else None
-    cuts = CutsCoordinator(hass, entry, client, club, bookings_coordinator=bookings)
+    watches = WatchManager(hass, entry.entry_id)
+    confirmations = ConfirmationStore()
+    cuts = CutsCoordinator(
+        hass,
+        entry,
+        client,
+        club,
+        bookings_coordinator=bookings,
+        watches=watches,
+    )
     courses = CoursesCoordinator(hass, entry, client)
     attendance = (
         AttendanceCoordinator(hass, entry, client)
@@ -136,6 +147,7 @@ async def async_setup_entry(
             if isinstance(secondary.last_exception, ConfigEntryAuthFailed):
                 raise secondary.last_exception
         except ConfigEntryAuthFailed:
+            cuts.async_cancel_cooldown_wakeup()
             await client.async_close()
             raise
         except (UpdateFailed, ConfigEntryNotReady) as err:
@@ -152,6 +164,8 @@ async def async_setup_entry(
         courses=courses,
         bookings=bookings,
         attendance=attendance,
+        watches=watches,
+        confirmations=confirmations,
         studio_id=int(entry.data[CONF_STUDIO_ID]),
         studio_name=str(
             club.data.detail.name
@@ -174,6 +188,8 @@ async def async_unload_entry(
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
         if hasattr(entry, "runtime_data") and entry.runtime_data is not None:
+            entry.runtime_data.cuts.async_cancel_cooldown_wakeup()
+            entry.runtime_data.confirmations.clear_entry(entry.entry_id)
             await entry.runtime_data.client.async_close()
         remaining = [
             e
@@ -190,10 +206,12 @@ async def async_unload_entry(
 async def async_remove_entry(
     hass: HomeAssistant, entry: PlanetFitnessConfigEntry
 ) -> None:
-    """Clean up persisted slot storage and write locks when an entry is deleted."""
+    """Clean up persisted slot/watch storage and write locks when an entry is deleted."""
     release_write_lock(entry.entry_id)
     store: Store[dict] = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.cuts_slots")
     await store.async_remove()
+    watch_store: Store[dict] = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.watches")
+    await watch_store.async_remove()
 
 
 async def _async_reload_entry(

@@ -1,18 +1,20 @@
-"""Independent DataUpdateCoordinators and smart persisted slot deduplication."""
+"""Independent DataUpdateCoordinators, lossless cooldown alert queue, and watches."""
 
 from __future__ import annotations
 
 import logging
 import time
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers.event import async_track_point_in_time
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
 
 from .api import (
     PlanetFitnessAuthError,
@@ -21,6 +23,7 @@ from .api import (
     PlanetFitnessPermissionError,
     PlanetFitnessRateLimitError,
 )
+from .confirmations import ConfirmationStore
 from .const import (
     ALERT_MODE_ANY,
     ALERT_MODE_BEFORE_NEXT_BOOKING,
@@ -63,6 +66,8 @@ from .const import (
     DEFAULT_TIMEZONE,
     DOMAIN,
     EVENT_SLOT_AVAILABLE,
+    EVENT_WATCH_MATCHED,
+    MAX_PERSISTED_SLOT_KEYS,
     STATIC_CACHE_TTL_HOURS,
 )
 from .hours import build_club_hours
@@ -86,6 +91,7 @@ from .trend import (
     measure_occupancy_trend,
     prune_samples,
 )
+from .watches import WatchManager
 
 _LOGGER = logging.getLogger(__name__)
 _SLOT_STORE_VERSION = 1
@@ -118,7 +124,7 @@ class _BasePFCoordinator[T](DataUpdateCoordinator[T]):
         self._rate_limit_until: datetime | None = None
 
     async def _async_update_data(self) -> T:
-        now = datetime.now(UTC)
+        now = dt_util.utcnow()
         if self._rate_limit_until is not None and now < self._rate_limit_until:
             remaining = int((self._rate_limit_until - now).total_seconds())
             raise UpdateFailed(f"Rate limit cooldown active ({remaining}s remaining)")
@@ -139,7 +145,7 @@ class _BasePFCoordinator[T](DataUpdateCoordinator[T]):
             self.last_error_code = "api_error"
             raise UpdateFailed(str(err)) from err
 
-        self.last_successful_update = datetime.now(UTC)
+        self.last_successful_update = dt_util.utcnow()
         self.last_error_code = None
         self._rate_limit_until = None
         return data
@@ -164,23 +170,26 @@ class ClubCoordinator(_BasePFCoordinator[ClubSnapshot]):
         self.studio_id = int(entry.data[CONF_STUDIO_ID])
         self._occupancy_samples: list[OccupancySample] = []
         self.occupancy_trend: TrendResult | None = None
+        self.last_occupancy_measurement_at: datetime | None = None
         self._cached_membership: MembershipSummary | None = None
         self._membership_fetched_at: datetime | None = None
 
     async def _fetch(self) -> ClubSnapshot:
         detail = await self.client.async_get_studio_detail(self.studio_id)
         hours = build_club_hours(detail.opening_hours, detail.closing_periods)
-        now_local = datetime.now(parse_zone(detail.zone_id))
+        now_local = dt_util.now(parse_zone(detail.zone_id))
         club_open = hours.is_open_at(now_local) if detail.opening_hours else None
 
         occupancy = await self.client.async_get_occupancy(
             self.studio_id, zone_id=detail.zone_id, club_open=club_open
         )
+        now_utc = dt_util.utcnow()
         if (
             occupancy.revealed
             and occupancy.current_percentage is not None
             and club_open is not False
         ):
+            self.last_occupancy_measurement_at = occupancy.measured_at or now_utc
             now_mono = time.monotonic()
             self._occupancy_samples.append(
                 OccupancySample(at=now_mono, percentage=occupancy.current_percentage)
@@ -200,7 +209,6 @@ class ClubCoordinator(_BasePFCoordinator[ClubSnapshot]):
             self.occupancy_trend = None
 
         membership = self._cached_membership
-        now_utc = datetime.now(UTC)
         if self.client.is_member_mode and (
             self._membership_fetched_at is None
             or now_utc - self._membership_fetched_at
@@ -223,7 +231,7 @@ class ClubCoordinator(_BasePFCoordinator[ClubSnapshot]):
 
 
 class CutsCoordinator(_BasePFCoordinator[dict[int, BenefitAvailability]]):
-    """Coordinator for PF Cuts availability with smart anti-spam alert engine."""
+    """Coordinator for PF Cuts availability with lossless cooldown alert queue."""
 
     def __init__(
         self,
@@ -232,13 +240,16 @@ class CutsCoordinator(_BasePFCoordinator[dict[int, BenefitAvailability]]):
         client: PlanetFitnessClient,
         club_coordinator: ClubCoordinator,
         bookings_coordinator: BookingsCoordinator | None = None,
+        watches: WatchManager | None = None,
     ) -> None:
         interval = int(
             entry.options.get(CONF_CUTS_SCAN_INTERVAL, DEFAULT_CUTS_SCAN_INTERVAL)
         )
         super().__init__(hass, entry, client, "cuts", interval)
         self.studio_id = int(entry.data[CONF_STUDIO_ID])
-        self.studio_name = str(entry.data.get(CONF_STUDIO_NAME, f"Club {self.studio_id}"))
+        self.studio_name = str(
+            entry.data.get(CONF_STUDIO_NAME, f"Club {self.studio_id}")
+        )
         self.zone_id = str(entry.data.get(CONF_STUDIO_TIMEZONE, DEFAULT_TIMEZONE))
         self.benefit_ids: list[int] = [
             int(b) for b in entry.data.get(CONF_BENEFIT_IDS, [])
@@ -280,34 +291,73 @@ class CutsCoordinator(_BasePFCoordinator[dict[int, BenefitAvailability]]):
 
         self._club_coordinator = club_coordinator
         self._bookings_coordinator = bookings_coordinator
+        self._watches = watches
         self._store: Store[dict[str, Any]] = Store(
             hass, _SLOT_STORE_VERSION, f"{DOMAIN}.{entry.entry_id}.cuts_slots"
         )
         self._store_loaded = False
         self._initialized = False
-        self._active_slot_keys: set[str] = set()
+        # Distinct sets: notified_keys (already alerted/baselined) vs pending_keys (held by cooldown)
+        self._notified_keys: set[str] = set()
+        self._pending_keys: set[str] = set()
         self._stored_filter_signature: str | None = None
         self._known_dates: dict[str, set[str]] = {}
         self._last_alert_at: dict[str, datetime] = {}
         self._benefit_names: dict[int, str] = {}
+        self._unsub_cooldown_wakeup: CALLBACK_TYPE | None = None
+        self.raw_data: dict[int, BenefitAvailability] = {}
+
+    @property
+    def pending_notification_count(self) -> int:
+        """Number of currently available slots waiting for cooldown to finish."""
+        return len(self._pending_keys)
 
     @property
     def _current_alert_signature(self) -> str:
         return (
-            f"{self.slot_filter.signature}|{self.alert_mode}|"
+            f"{self.studio_id}|{self.slot_filter.signature}|{self.alert_mode}|"
             f"{self.alert_max_days}"
         )
 
+    @callback
+    def async_cancel_cooldown_wakeup(self) -> None:
+        """Cancel any scheduled post-cooldown refresh timer cleanly."""
+        if self._unsub_cooldown_wakeup is not None:
+            self._unsub_cooldown_wakeup()
+            self._unsub_cooldown_wakeup = None
+
+    @callback
+    def _schedule_cooldown_wakeup(self, wake_at: datetime) -> None:
+        self.async_cancel_cooldown_wakeup()
+        self._unsub_cooldown_wakeup = async_track_point_in_time(
+            self.hass, self._on_cooldown_expired, wake_at
+        )
+
+    @callback
+    def _on_cooldown_expired(self, _now: datetime) -> None:
+        self._unsub_cooldown_wakeup = None
+        self.hass.async_create_task(self.async_request_refresh())
+
     async def async_load_state(self) -> None:
-        """Restore persisted slot keys, dates, filter signature, and cooldowns."""
+        """Restore persisted notified/pending slot keys, dates, filter signature, and cooldowns."""
         if self._store_loaded:
             return
         stored = await self._store.async_load()
         if isinstance(stored, dict):
             self._initialized = bool(stored.get("initialized", False))
-            keys = stored.get("active_keys")
-            if isinstance(keys, list):
-                self._active_slot_keys = {str(k) for k in keys}
+            # Backwards-compatible migration from 0.3.x 'active_keys' to 'notified_keys'
+            raw_notified = stored.get("notified_keys")
+            if raw_notified is None:
+                raw_notified = stored.get("active_keys")
+            if isinstance(raw_notified, list):
+                self._notified_keys = {
+                    str(k) for k in raw_notified[:MAX_PERSISTED_SLOT_KEYS]
+                }
+            raw_pending = stored.get("pending_keys")
+            if isinstance(raw_pending, list):
+                self._pending_keys = {
+                    str(k) for k in raw_pending[:MAX_PERSISTED_SLOT_KEYS]
+                }
             sig = stored.get("filter_signature")
             if isinstance(sig, str):
                 self._stored_filter_signature = sig
@@ -330,6 +380,7 @@ class CutsCoordinator(_BasePFCoordinator[dict[int, BenefitAvailability]]):
 
     async def async_remove_storage(self) -> None:
         """Remove persisted slot store when the config entry is deleted."""
+        self.async_cancel_cooldown_wakeup()
         await self._store.async_remove()
 
     def _member_booked_windows(self) -> list[MemberBooking]:
@@ -355,15 +406,16 @@ class CutsCoordinator(_BasePFCoordinator[dict[int, BenefitAvailability]]):
         return False
 
     def _next_member_booking_start(
-        self, benefit_id: int, bookings: list[MemberBooking], now_local: datetime
+        self, benefit_id: int | None, bookings: list[MemberBooking], now_local: datetime
     ) -> datetime | None:
-        future_exact = [
-            b.start
-            for b in bookings
-            if b.start > now_local and b.benefit_id == benefit_id
-        ]
-        if future_exact:
-            return min(future_exact)
+        if benefit_id is not None:
+            future_exact = [
+                b.start
+                for b in bookings
+                if b.start > now_local and b.benefit_id == benefit_id
+            ]
+            if future_exact:
+                return min(future_exact)
         future_appt = [
             b.start
             for b in bookings
@@ -384,7 +436,6 @@ class CutsCoordinator(_BasePFCoordinator[dict[int, BenefitAvailability]]):
             if self.alert_mode == ALERT_MODE_ANY
             else filtered_avail.slots
         )
-        # Never alert on past slots or slots already booked by the member
         eligible = [
             s
             for s in pool
@@ -403,7 +454,7 @@ class CutsCoordinator(_BasePFCoordinator[dict[int, BenefitAvailability]]):
             if next_bk is not None:
                 eligible = [s for s in eligible if s.start < next_bk]
 
-        return eligible
+        return sorted(eligible, key=lambda s: (s.start, s.stable_key))
 
     @staticmethod
     def _classify_trigger_reason(
@@ -430,8 +481,8 @@ class CutsCoordinator(_BasePFCoordinator[dict[int, BenefitAvailability]]):
             self._club_coordinator.data.detail if self._club_coordinator.data else None
         )
         zone_id = studio_detail.zone_id if studio_detail else self.zone_id
-        now_local = datetime.now(parse_zone(zone_id))
-        now_utc = datetime.now(UTC)
+        now_local = dt_util.now(parse_zone(zone_id))
+        now_utc = dt_util.utcnow()
         bookings = self._member_booked_windows()
 
         current_sig = self._current_alert_signature
@@ -440,14 +491,17 @@ class CutsCoordinator(_BasePFCoordinator[dict[int, BenefitAvailability]]):
             and self._stored_filter_signature is not None
             and self._stored_filter_signature != current_sig
         )
-        suppress_alerts = (
-            (not self._initialized) or filter_changed or recovering_from_error
-        )
 
         results: dict[int, BenefitAvailability] = {}
-        current_keys: set[str] = set()
+        raw_results: dict[int, BenefitAvailability] = {}
+        all_eligible_keys: set[str] = set()
+        prev_notified = set(self._notified_keys)
+        prev_pending = set(self._pending_keys)
+        next_notified: set[str] = set()
+        next_pending: set[str] = set()
         new_known_dates: dict[str, set[str]] = {}
         new_events: list[dict[str, Any]] = []
+        earliest_wakeup: datetime | None = None
 
         for benefit_id in benefit_ids:
             raw_avail = await self.client.async_get_benefit_availability(
@@ -458,6 +512,7 @@ class CutsCoordinator(_BasePFCoordinator[dict[int, BenefitAvailability]]):
                 benefit_name=self._benefit_names.get(benefit_id),
             )
             self._benefit_names[benefit_id] = raw_avail.benefit_name
+            raw_results[benefit_id] = raw_avail
             avail = _apply_slot_filter(raw_avail, self.slot_filter)
             results[benefit_id] = avail
 
@@ -470,32 +525,60 @@ class CutsCoordinator(_BasePFCoordinator[dict[int, BenefitAvailability]]):
             candidates = self._select_alert_candidates(
                 raw_avail, avail, now_local=now_local, bookings=bookings
             )
-            new_slots: list[AppointmentSlot] = []
-            for slot in candidates:
-                key = slot.stable_key
-                current_keys.add(key)
-                if not suppress_alerts and key not in self._active_slot_keys:
-                    new_slots.append(slot)
+            cand_keys = {s.stable_key for s in candidates}
+            all_eligible_keys |= cand_keys
 
-            if not new_slots:
+            if (not self._initialized) or filter_changed:
+                # Re-baseline cleanly on initial setup or filter change without firing spam
+                next_notified |= cand_keys
                 continue
 
-            if self.alert_mode == ALERT_MODE_BEST_ONLY:
-                new_slots = [new_slots[0]]
+            if recovering_from_error:
+                # Preserve still-available cooldown-held pending slots across brief outages,
+                # while re-baselining non-pending slots silently so outage recovery never floods
+                still_pending = cand_keys & prev_pending
+                next_pending |= still_pending
+                next_notified |= cand_keys - still_pending
+                continue
 
-            # Cooldown gate per benefit
+            # Keep previously notified keys that are STILL available (vanished keys drop naturally)
+            still_notified = cand_keys & prev_notified
+            next_notified |= still_notified
+
+            # Any currently available eligible slot NOT already notified becomes (or stays) pending!
+            pending_slots = [s for s in candidates if s.stable_key not in still_notified]
+            if not pending_slots:
+                continue
+
+            # Check per-benefit cooldown
+            cooldown_active = False
             if self.alert_cooldown_minutes > 0:
                 last_at = self._last_alert_at.get(bid_key)
-                if last_at is not None and (
-                    now_utc - last_at < timedelta(minutes=self.alert_cooldown_minutes)
-                ):
-                    continue
+                cooldown_delta = timedelta(minutes=self.alert_cooldown_minutes)
+                if last_at is not None and (now_utc - last_at) < cooldown_delta:
+                    cooldown_active = True
+                    wake_at = last_at + cooldown_delta + timedelta(seconds=1)
+                    if earliest_wakeup is None or wake_at < earliest_wakeup:
+                        earliest_wakeup = wake_at
 
-            trigger_reason = self._classify_trigger_reason(new_slots, prev_dates)
+            if cooldown_active:
+                # Hold in pending_keys (NEVER mark notified!) so they are delivered after cooldown
+                next_pending |= {s.stable_key for s in pending_slots}
+                continue
+
+            # Cooldown expired (or 0): deliver pending slots now (re-filtered & sorted!)
+            delayed = any(s.stable_key in prev_pending for s in pending_slots)
+            deliver_slots = (
+                [pending_slots[0]]
+                if self.alert_mode == ALERT_MODE_BEST_ONLY
+                else pending_slots
+            )
+            trigger_reason = self._classify_trigger_reason(deliver_slots, prev_dates)
             self._last_alert_at[bid_key] = now_utc
 
             if self.alert_group_slots:
-                first = new_slots[0]
+                next_notified |= {s.stable_key for s in pending_slots}
+                first = deliver_slots[0]
                 new_events.append(
                     {
                         "entry_id": (
@@ -508,8 +591,9 @@ class CutsCoordinator(_BasePFCoordinator[dict[int, BenefitAvailability]]):
                         "start": first.start.isoformat(),
                         "end": first.end.isoformat(),
                         "booking_url": avail.booking_url,
-                        "slots_count": len(new_slots),
-                        "grouped": len(new_slots) > 1,
+                        "slots_count": len(deliver_slots),
+                        "grouped": len(deliver_slots) > 1,
+                        "delayed_by_cooldown": delayed,
                         "trigger_reason": trigger_reason,
                         "alert_mode": self.alert_mode,
                         "slots": [
@@ -518,11 +602,18 @@ class CutsCoordinator(_BasePFCoordinator[dict[int, BenefitAvailability]]):
                                 "start": s.start.isoformat(),
                                 "end": s.end.isoformat(),
                             }
-                            for s in new_slots[:10]
+                            for s in deliver_slots[:10]
                         ],
                     }
                 )
             else:
+                emitted = deliver_slots[:_MAX_UNGROUPED_EVENTS_PER_POLL]
+                overflow = deliver_slots[_MAX_UNGROUPED_EVENTS_PER_POLL:]
+                next_notified |= {s.stable_key for s in emitted}
+                if self.alert_mode == ALERT_MODE_BEST_ONLY:
+                    next_notified |= {s.stable_key for s in pending_slots}
+                else:
+                    next_pending |= {s.stable_key for s in overflow}
                 new_events.extend(
                     {
                         "entry_id": (
@@ -539,32 +630,47 @@ class CutsCoordinator(_BasePFCoordinator[dict[int, BenefitAvailability]]):
                         "booking_url": avail.booking_url,
                         "slots_count": 1,
                         "grouped": False,
+                        "delayed_by_cooldown": delayed,
                         "trigger_reason": trigger_reason,
                         "alert_mode": self.alert_mode,
                     }
-                    for slot in new_slots[:_MAX_UNGROUPED_EVENTS_PER_POLL]
+                    for slot in emitted
                 )
 
-        # Persist only after a complete successful poll so transient errors never clear state
+        # Schedule or clear post-cooldown wakeup cleanly
+        if earliest_wakeup is not None:
+            self._schedule_cooldown_wakeup(earliest_wakeup)
+        else:
+            self.async_cancel_cooldown_wakeup()
+
+        # Keep full in-memory sets for active horizon; bound persisted snapshots cleanly
+        bounded_notified = sorted(next_notified)[-MAX_PERSISTED_SLOT_KEYS:]
+        bounded_pending = sorted(next_pending)[-MAX_PERSISTED_SLOT_KEYS:]
+
         changed = (
             (not self._initialized)
-            or (current_keys != self._active_slot_keys)
+            or (next_notified != self._notified_keys)
+            or (next_pending != self._pending_keys)
             or (self._stored_filter_signature != current_sig)
             or (new_known_dates != self._known_dates)
             or bool(new_events)
         )
-        self._active_slot_keys = current_keys
+        self._notified_keys = next_notified
+        self._pending_keys = next_pending
         self._stored_filter_signature = current_sig
         self._known_dates = new_known_dates
         self._initialized = True
+        self.raw_data = raw_results
+
         if changed:
             await self._store.async_save(
                 {
                     "initialized": True,
-                    "active_keys": sorted(self._active_slot_keys),
+                    "notified_keys": bounded_notified,
+                    "pending_keys": bounded_pending,
                     "filter_signature": self._stored_filter_signature,
                     "known_dates": {
-                        k: sorted(v) for k, v in self._known_dates.items()
+                        k: sorted(v)[-35:] for k, v in self._known_dates.items()
                     },
                     "last_alert_at": {
                         k: v.isoformat() for k, v in self._last_alert_at.items()
@@ -574,6 +680,20 @@ class CutsCoordinator(_BasePFCoordinator[dict[int, BenefitAvailability]]):
 
         for payload in new_events:
             self.hass.bus.async_fire(EVENT_SLOT_AVAILABLE, payload)
+
+        # Evaluate active temporary watches against latest raw availability
+        if self._watches is not None and not recovering_from_error:
+            next_bk_any = self._next_member_booking_start(None, bookings, now_local)
+            watch_events = await self._watches.async_evaluate(
+                raw_results,
+                now_local=now_local,
+                now_utc=now_utc,
+                club_name=self.studio_name,
+                entry_id=self.config_entry.entry_id if self.config_entry else None,
+                next_booking_start=next_bk_any,
+            )
+            for payload in watch_events:
+                self.hass.bus.async_fire(EVENT_WATCH_MATCHED, payload)
 
         return results
 
@@ -649,6 +769,8 @@ class PlanetFitnessRuntimeData:
     courses: CoursesCoordinator
     bookings: BookingsCoordinator | None
     attendance: AttendanceCoordinator | None
+    watches: WatchManager
+    confirmations: ConfirmationStore
     studio_id: int
     studio_name: str
     is_member_mode: bool

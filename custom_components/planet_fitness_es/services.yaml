@@ -1,16 +1,14 @@
 check_availability:
   name: Consultar disponibilidad de citas (PF Cuts)
-  description: Consulta los huecos disponibles en el portal oficial para el club y servicios configurados. Admite caché local para evitar peticiones HTTP repetidas y filtro de citas anteriores a tu próxima reserva.
+  description: Consulta los huecos disponibles en el portal oficial para el club y servicios configurados. Admite caché local, rango de fechas, hora mínima/máxima, exclusión de horarios ocupados, agrupación de turnos consecutivos y filtro anterior a tu próxima reserva.
   fields:
     entry_id:
       name: Entrada de configuración
-      description: Identificador de la entrada si hay varios clubes configurados.
       required: false
       selector:
         text:
     benefit_id:
       name: Identificador de servicio
-      description: Filtra la consulta a un servicio concreto (por ejemplo, PF Cuts Hombre o PF CUTS Mujer).
       required: false
       selector:
         number:
@@ -18,7 +16,6 @@ check_availability:
           mode: box
     horizon_days:
       name: Horizonte en días
-      description: Número de días a consultar (entre 1 y 28). Se divide automáticamente en ventanas de hasta 7 días.
       required: false
       default: 14
       selector:
@@ -27,48 +24,57 @@ check_availability:
           max: 28
           mode: slider
     start_date:
-      name: Fecha inicial
-      description: Fecha inicial opcional en formato AAAA-MM-DD.
+      name: Fecha inicial (AAAA-MM-DD)
+      required: false
+      selector:
+        text:
+    end_date:
+      name: Fecha límite (AAAA-MM-DD)
+      required: false
+      selector:
+        text:
+    after_datetime:
+      name: Solo posteriores a (ISO 8601)
       required: false
       selector:
         text:
     weekdays:
       name: Días de la semana
-      description: Filtra los turnos por días de la semana (mon, tue, wed, thu, fri, sat, sun).
       required: false
       selector:
         select:
           multiple: true
-          options:
-            - mon
-            - tue
-            - wed
-            - thu
-            - fri
-            - sat
-            - sun
+          options: [mon, tue, wed, thu, fri, sat, sun]
     time_from:
       name: Hora mínima (HH:MM)
-      description: Hora local mínima del club para filtrar turnos (por ejemplo, 17:00).
       required: false
       selector:
         text:
     time_to:
       name: Hora máxima (HH:MM)
-      description: Hora local máxima del club para filtrar turnos (por ejemplo, 21:00).
       required: false
       selector:
         text:
     use_cached:
       name: Usar datos en caché
-      description: Si está activado, reutiliza el último sondeo del coordinador sin emitir nuevas peticiones HTTP.
       required: false
       default: false
       selector:
         boolean:
     before_next_booking:
       name: Solo anteriores a mi próxima reserva
-      description: Devuelve únicamente turnos anteriores a tu próxima reserva activa.
+      required: false
+      default: false
+      selector:
+        boolean:
+    exclude_booked:
+      name: Excluir horarios ya reservados
+      required: false
+      default: true
+      selector:
+        boolean:
+    group_consecutive:
+      name: Agrupar turnos consecutivos
       required: false
       default: false
       selector:
@@ -80,36 +86,33 @@ list_bookings:
   fields:
     entry_id:
       name: Entrada de configuración
-      description: Identificador de la entrada si hay varias cuentas configuradas.
       required: false
       selector:
         text:
 
 get_club_status:
   name: Obtener estado completo del club
-  description: Devuelve un resumen estructurado en caché (0 peticiones HTTP) con horario de hoy, estado abierto/cerrado, aforo, tendencia, mejor franja horaria, próxima clase, próxima reserva y resumen de PF Cuts.
+  description: Devuelve un resumen estructurado en caché (0 peticiones HTTP) con horario de hoy, horarios especiales, aforo actual, tendencia, comparación histórica, mejores franjas de hoy y mañana, próximas clases, próxima reserva y resumen de PF Cuts.
   fields:
     entry_id:
       name: Entrada de configuración
-      description: Identificador de la entrada si hay varios clubes configurados.
       required: false
       selector:
         text:
 
 get_attendance_summary:
   name: Obtener resumen de asistencia
-  description: Devuelve estadísticas de asistencia (semana actual, últimos 30 días, año, racha semanal, última visita y días transcurridos) de la cuenta de socio.
+  description: Devuelve estadísticas de asistencia (semana actual, últimos 30 días, año, racha semanal, última visita y días transcurridos).
   fields:
     entry_id:
       name: Entrada de configuración
-      description: Identificador de la entrada si hay varias cuentas configuradas.
       required: false
       selector:
         text:
 
 book_appointment:
   name: Reservar cita individual (PF Cuts)
-  description: Reserva un turno disponible si las escrituras están activadas explícitamente en opciones y todos los parámetros de confirmación (club, servicio, horario, coste y moneda) coinciden. Verifica el resultado real en Mis reservas.
+  description: Reserva un turno disponible si las escrituras están activadas en opciones y todos los parámetros de confirmación (club, servicio, horario, coste exacto Decimal y moneda) coinciden. Verifica el resultado real en Mis reservas.
   fields:
     entry_id:
       name: Entrada de configuración
@@ -118,7 +121,6 @@ book_appointment:
         text:
     club_name:
       name: Nombre del club
-      description: Debe coincidir con el club configurado.
       required: true
       selector:
         text:
@@ -131,25 +133,21 @@ book_appointment:
           mode: box
     service_name:
       name: Nombre del servicio
-      description: Debe coincidir con el servicio consultado.
       required: true
       selector:
         text:
     start_datetime:
       name: Inicio del turno
-      description: Fecha y hora ISO 8601 con zona horaria del turno.
       required: true
       selector:
         text:
     end_datetime:
       name: Fin del turno
-      description: Fecha y hora ISO 8601 con zona horaria del turno.
       required: true
       selector:
         text:
     acknowledged_cost:
       name: Coste confirmado
-      description: Importe exacto confirmado para la reserva (0.00 si está incluida en la membresía). Se bloquea si el precio del proveedor es desconocido o cambia.
       required: true
       selector:
         number:
@@ -158,11 +156,16 @@ book_appointment:
           mode: box
     acknowledged_currency:
       name: Moneda confirmada (ISO 4217)
-      description: Código de moneda de 3 letras (por defecto EUR).
       required: false
       default: EUR
       selector:
         text:
+    acknowledged_contingent:
+      name: Acepto consumo de bono o prestación
+      required: false
+      default: false
+      selector:
+        boolean:
     acknowledged_terms:
       name: Condiciones aceptadas
       required: true
@@ -176,7 +179,7 @@ book_appointment:
 
 book_class:
   name: Reservar clase colectiva
-  description: Reserva una plaza en una clase del club con las mismas garantías que PF Cuts (horario, club, precio, disponibilidad y diferenciación estricta entre plaza confirmada y lista de espera).
+  description: Reserva una plaza en una clase del club con validación estricta de horario, club, aforo, precio y diferenciación entre plaza confirmada y lista de espera.
   fields:
     entry_id:
       name: Entrada de configuración
@@ -202,19 +205,16 @@ book_class:
         text:
     start_datetime:
       name: Inicio de la clase
-      description: Fecha y hora ISO 8601 con zona horaria de inicio de la clase.
       required: true
       selector:
         text:
     end_datetime:
       name: Fin de la clase
-      description: Fecha y hora ISO 8601 con zona horaria de fin de la clase.
       required: true
       selector:
         text:
     acknowledged_cost:
       name: Coste confirmado
-      description: Importe exacto confirmado (0.00 si está incluida en la membresía).
       required: true
       selector:
         number:
@@ -227,9 +227,14 @@ book_class:
       default: EUR
       selector:
         text:
+    acknowledged_contingent:
+      name: Acepto consumo de bono o prestación
+      required: false
+      default: false
+      selector:
+        boolean:
     waiting_list:
       name: Solicitar lista de espera
-      description: Permite apuntarse a lista de espera si la clase está llena. Nunca se comunica como plaza confirmada.
       required: false
       default: false
       selector:
@@ -247,7 +252,7 @@ book_class:
 
 cancel_booking:
   name: Cancelar reserva propia
-  description: Cancela una reserva existente tras verificar titularidad y política de cancelación completa en Mis reservas. Bloquea si la política es desconocida o expirada.
+  description: Cancela una reserva existente tras verificar titularidad y política explícita de cancelación (fail-closed ante política desconocida o incompleta).
   fields:
     entry_id:
       name: Entrada de configuración
@@ -264,15 +269,247 @@ cancel_booking:
       required: false
       selector:
         text:
+    service_name:
+      name: Nombre del servicio (verificación opcional)
+      required: false
+      selector:
+        text:
+    start_datetime:
+      name: Inicio de la reserva (verificación opcional)
+      required: false
+      selector:
+        text:
     acknowledged_penalty:
-      name: Acepto posible penalización
-      description: Requerido únicamente si la política del club indica penalización por cancelación.
+      name: Acepto penalización conocida
       required: false
       default: false
       selector:
         boolean:
+    acknowledged_penalty_amount:
+      name: Importe exacto de la penalización
+      required: false
+      selector:
+        number:
+          min: 0
+          step: 0.01
+          mode: box
+    acknowledged_penalty_currency:
+      name: Moneda de la penalización (ISO 4217)
+      required: false
+      selector:
+        text:
     confirm:
       name: Confirmación explícita
       required: true
       selector:
         boolean:
+
+prepare_operation:
+  name: Preparar confirmación de reserva o cancelación
+  description: Valida disponibilidad, coste o política de cancelación sin ejecutar cambios y genera un token de un solo uso vinculado al solicitante, chat y operación concreta con caducidad corta.
+  fields:
+    entry_id:
+      name: Entrada de configuración
+      required: false
+      selector:
+        text:
+    operation_type:
+      name: Tipo de operación
+      required: true
+      selector:
+        select:
+          options: [book_appointment, book_class, cancel_booking]
+    requester_id:
+      name: Solicitante autorizado
+      required: true
+      selector:
+        text:
+    chat_id:
+      name: Identificador del chat
+      required: true
+      selector:
+        text:
+    ttl_seconds:
+      name: Caducidad del token (segundos)
+      required: false
+      default: 300
+      selector:
+        number:
+          min: 30
+          max: 900
+          mode: box
+    benefit_id:
+      name: Identificador de servicio (PF Cuts)
+      required: false
+      selector:
+        number:
+          min: 1
+          mode: box
+    service_name:
+      name: Nombre del servicio
+      required: false
+      selector:
+        text:
+    course_id:
+      name: Identificador de clase
+      required: false
+      selector:
+        number:
+          min: 1
+          mode: box
+    class_name:
+      name: Nombre de la clase
+      required: false
+      selector:
+        text:
+    booking_id:
+      name: Identificador de reserva (para cancelar)
+      required: false
+      selector:
+        text:
+    start_datetime:
+      name: Inicio (ISO 8601)
+      required: false
+      selector:
+        text:
+    end_datetime:
+      name: Fin (ISO 8601)
+      required: false
+      selector:
+        text:
+    waiting_list:
+      name: Lista de espera
+      required: false
+      default: false
+      selector:
+        boolean:
+
+execute_confirmed_operation:
+  name: Ejecutar operación confirmada mediante token único
+  description: Valida y consume un token de un solo uso verificando solicitante, chat y vigencia, revalida disponibilidad/precio en vivo y ejecuta la operación con reconciliación.
+  fields:
+    entry_id:
+      name: Entrada de configuración
+      required: false
+      selector:
+        text:
+    confirmation_token:
+      name: Token de confirmación
+      required: true
+      selector:
+        text:
+    requester_id:
+      name: Solicitante autorizado
+      required: true
+      selector:
+        text:
+    chat_id:
+      name: Identificador del chat
+      required: true
+      selector:
+        text:
+    confirm:
+      name: Confirmación explícita
+      required: true
+      selector:
+        boolean:
+
+create_watch:
+  name: Crear búsqueda temporal de citas (PF Cuts)
+  description: Crea un aviso temporal deduplicado con fecha límite y caducidad automática que emite el evento planet_fitness_es_watch_matched cuando aparezcan huecos compatibles.
+  fields:
+    entry_id:
+      name: Entrada de configuración
+      required: false
+      selector:
+        text:
+    label:
+      name: Descripción del aviso
+      required: false
+      default: Búsqueda temporal PF Cuts
+      selector:
+        text:
+    benefit_id:
+      name: Identificador del servicio (opcional)
+      required: false
+      selector:
+        number:
+          min: 1
+          mode: box
+    start_date:
+      name: Fecha inicial (AAAA-MM-DD)
+      required: false
+      selector:
+        text:
+    end_date:
+      name: Fecha límite (AAAA-MM-DD)
+      required: true
+      selector:
+        text:
+    weekdays:
+      name: Días preferidos
+      required: false
+      selector:
+        select:
+          multiple: true
+          options: [mon, tue, wed, thu, fri, sat, sun]
+    time_from:
+      name: Hora mínima (HH:MM)
+      required: false
+      selector:
+        text:
+    time_to:
+      name: Hora máxima (HH:MM)
+      required: false
+      selector:
+        text:
+    before_next_booking:
+      name: Solo anteriores a mi próxima reserva
+      required: false
+      default: false
+      selector:
+        boolean:
+    ttl_hours:
+      name: Caducidad (horas)
+      required: false
+      default: 72
+      selector:
+        number:
+          min: 1
+          max: 672
+          mode: box
+    requester_id:
+      name: Solicitante (opcional)
+      required: false
+      selector:
+        text:
+    chat_id:
+      name: Chat de destino (opcional)
+      required: false
+      selector:
+        text:
+
+list_watches:
+  name: Listar búsquedas temporales activas
+  description: Devuelve las búsquedas temporales de PF Cuts vigentes y purga las caducadas.
+  fields:
+    entry_id:
+      name: Entrada de configuración
+      required: false
+      selector:
+        text:
+
+cancel_watch:
+  name: Cancelar búsqueda temporal
+  description: Cancela y elimina una búsqueda temporal activa mediante su watch_id.
+  fields:
+    entry_id:
+      name: Entrada de configuración
+      required: false
+      selector:
+        text:
+    watch_id:
+      name: Identificador de la búsqueda
+      required: true
+      selector:
+        text:
