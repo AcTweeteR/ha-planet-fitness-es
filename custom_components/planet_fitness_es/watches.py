@@ -68,6 +68,26 @@ from .models import (
 
 _WATCH_STORE_VERSION = 2
 
+
+class _WatchStore(Store[dict[str, Any]]):
+    """Store subclass supporting seamless migration from 0.4.0 (v1) to 0.5.x (v2)."""
+
+    async def _async_migrate_func(
+        self,
+        old_major_version: int,
+        old_minor_version: int,
+        old_data: dict[str, Any],
+    ) -> dict[str, Any]:
+        if old_major_version == 1 and isinstance(old_data, dict):
+            return {
+                "watches": list(old_data.get("watches") or []),
+                "activity": list(old_data.get("activity") or []),
+                "processed_message_ids": list(
+                    old_data.get("processed_message_ids") or []
+                ),
+            }
+        return old_data
+
 _TERMINAL_STATUSES: frozenset[WatchStatus] = frozenset(
     {
         WatchStatus.BOOKED,
@@ -955,11 +975,8 @@ class WatchManager:
         self._studio_name = studio_name
         self._zone_id = zone_id
         self._account_hash = account_hash
-        self._store: Store[dict[str, Any]] = Store(
+        self._store: Store[dict[str, Any]] = _WatchStore(
             hass, _WATCH_STORE_VERSION, f"{DOMAIN}.{entry_id}.watches"
-        )
-        self._legacy_store: Store[dict[str, Any]] = Store(
-            hass, 1, f"{DOMAIN}.{entry_id}.watches"
         )
         self._lock = asyncio.Lock()
         self._loaded = False
@@ -1015,8 +1032,6 @@ class WatchManager:
         if self._loaded:
             return
         raw = await self._store.async_load()
-        if raw is None:
-            raw = await self._legacy_store.async_load()
         if isinstance(raw, dict):
             if isinstance(raw.get("watches"), list):
                 for item in raw["watches"]:
