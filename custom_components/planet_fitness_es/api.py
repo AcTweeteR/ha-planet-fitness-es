@@ -274,7 +274,21 @@ def _parse_pricing_info(
             or (not consumes_contingent and booking_info.get("consumesContingent") is not False)
         ))
     ):
-        return PricingInfo(consumes_contingent=consumes_contingent)
+        # Magicline member-only appointments omit both money and contingent flags:
+        # keep classification UNKNOWN (auto-book stays blocked), but flag interactive eligibility.
+        is_member_unpriced = (
+            state in _INCLUDED_BOOKING_STATES
+            and usable is True
+            and booking_option_type is None
+            and not consumes_contingent
+            and booking_info.get("consumesContingent") is None
+            and booking_info.get("money") is None
+            and booking_info.get("priceAndTaxInformation") is None
+        )
+        return PricingInfo(
+            consumes_contingent=consumes_contingent,
+            member_only_unpriced=is_member_unpriced,
+        )
 
     money_amount, money_currency, has_money = _extract_money_pair(
         booking_info.get("money")

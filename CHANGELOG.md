@@ -2,6 +2,12 @@
 
 Todos los cambios relevantes de este proyecto se documentan en este archivo siguiendo [Versionado Semántico](https://semver.org/lang/es/).
 
+## [0.6.2] — Reservas interactivas confirmadas para servicios `MEMBER_ONLY` sin importe en portal y búsqueda por nombre
+
+### Correcciones
+- **Soporte interactivo honesto para `MEMBER_ONLY` sin precio en portal (`models.py`, `api.py`, `services.py`, `watches.py`)**: Planet Fitness España devuelve en producción `bookingInfo={"state": "MEMBER_ONLY", "money": null, "priceAndTaxInformation": null, "usable": true}` (sin clave `consumesContingent`) en PF Cuts. Mantiene `classification=unknown` / `is_bookable_cost_known=False` y sigue bloqueando `auto_book` desatendido, pero habilita el flujo interactivo con confirmación explícita del usuario (`prepare_operation` → `execute_confirmed_operation`, `book_appointment` con `acknowledged_member_terms=true` y selección manual en `notify_and_select`) mostrando de forma transparente que el portal no indica importe ni si consume cupo, y abortando si aparece cualquier importe antes de escribir.
+- **Usabilidad para asistentes y lenguaje natural (`services.py`, `services.yaml`)**: `check_availability` admite filtro opcional `service_name`, y `prepare_operation` resuelve `benefit_id` desde `service_name` y `end_datetime` desde un turno único por `start_datetime` comparando instantes UTC.
+
 ## [0.6.1] — Barrera de despacho único, verificación de identidad del socio y evidencia estricta de precios y ofertas
 
 ### Correcciones críticas (P0 / P1)

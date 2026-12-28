@@ -323,6 +323,7 @@ class PricingInfo:
     currency: str | None = None
     consumes_contingent: bool = False
     tax_included: bool | None = None
+    member_only_unpriced: bool = False
 
     @property
     def is_bookable_cost_known(self) -> bool:
@@ -356,6 +357,7 @@ class PricingInfo:
             "currency": self.currency,
             "consumes_contingent": self.consumes_contingent,
             "tax_included": self.tax_included,
+            "member_only_unpriced": self.member_only_unpriced,
         }
 
 

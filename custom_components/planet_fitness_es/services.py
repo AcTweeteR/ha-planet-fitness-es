@@ -120,6 +120,7 @@ CHECK_AVAILABILITY_SCHEMA = vol.Schema(
     {
         vol.Optional("entry_id"): cv.string,
         vol.Optional("benefit_id"): vol.Coerce(int),
+        vol.Optional("service_name"): cv.string,
         vol.Optional("horizon_days", default=DEFAULT_HORIZON_DAYS): vol.All(
             vol.Coerce(int), vol.Range(min=MIN_HORIZON_DAYS, max=MAX_HORIZON_DAYS)
         ),
@@ -154,6 +155,7 @@ BOOK_APPOINTMENT_SCHEMA = vol.Schema(
         vol.Required("acknowledged_cost"): vol.Any(int, float, str),
         vol.Optional("acknowledged_currency"): cv.string,
         vol.Optional("acknowledged_contingent", default=False): cv.boolean,
+        vol.Optional("acknowledged_member_terms", default=False): cv.boolean,
         vol.Required("acknowledged_terms"): cv.boolean,
         vol.Required("confirm"): cv.boolean,
     }
@@ -588,20 +590,42 @@ async def async_register_services(hass: HomeAssistant) -> None:
                 "time_from and time_to must be valid HH:MM values with time_from <= time_to"
             )
 
-        benefit_ids = (
-            [int(call.data["benefit_id"])]
-            if call.data.get("benefit_id") is not None
-            else (
+        req_service_name = str(call.data.get("service_name") or "").strip()
+        if call.data.get("benefit_id") is not None:
+            benefit_ids = [int(call.data["benefit_id"])]
+        elif req_service_name:
+            cached_map_lookup = runtime.cuts.raw_data or runtime.cuts.data or {}
+            needle = normalize_text(req_service_name)
+            matched_ids = [
+                bid
+                for bid, av in cached_map_lookup.items()
+                if normalize_text(av.benefit_name) == needle
+                or needle in normalize_text(av.benefit_name)
+            ]
+            if not matched_ids:
+                try:
+                    discovered = await runtime.client.async_get_benefits(runtime.studio_id)
+                except PlanetFitnessError as err:
+                    raise HomeAssistantError(f"Error discovering services: {err}") from err
+                matched_ids = [
+                    b.benefit_id
+                    for b in discovered
+                    if normalize_text(b.name) == needle or needle in normalize_text(b.name)
+                ]
+            if not matched_ids:
+                raise ServiceValidationError(f"Unknown service_name: {req_service_name}")
+            benefit_ids = matched_ids
+        else:
+            benefit_ids = (
                 list(runtime.cuts.benefit_ids)
                 or sorted((runtime.cuts.data or {}).keys())
             )
-        )
-        if not benefit_ids:
-            try:
-                discovered = await runtime.client.async_get_benefits(runtime.studio_id)
-            except PlanetFitnessError as err:
-                raise HomeAssistantError(f"Error discovering services: {err}") from err
-            benefit_ids = [b.benefit_id for b in discovered]
+            if not benefit_ids:
+                try:
+                    discovered = await runtime.client.async_get_benefits(runtime.studio_id)
+                except PlanetFitnessError as err:
+                    raise HomeAssistantError(f"Error discovering services: {err}") from err
+                benefit_ids = [b.benefit_id for b in discovered]
 
         studio_detail = runtime.club.data.detail if runtime.club.data else None
         req_filter = SlotFilter(
@@ -1053,8 +1077,15 @@ async def async_register_services(hass: HomeAssistant) -> None:
             raise ServiceValidationError("Existing booking overlaps this time")
         if pricing and data.get("_pricing", pricing.as_dict()) != pricing.as_dict():
             raise ServiceValidationError("Pricing or benefit conditions changed")
-        if watch and (pricing is None or pricing.amount != 0):
-            raise ServiceValidationError("Paid watch operations are disabled")
+        if watch:
+            is_interactive_member = (
+                data.get("_context") is not None
+                and pricing is not None
+                and pricing.member_only_unpriced
+                and data.get("acknowledged_member_terms") is True
+            )
+            if not is_interactive_member and (pricing is None or pricing.amount != 0):
+                raise ServiceValidationError("Paid watch operations are disabled")
         def validate():
             _require_writes_enabled(rt)
             now = datetime.now(UTC)
@@ -1164,12 +1195,20 @@ async def async_register_services(hass: HomeAssistant) -> None:
                 f"service_name mismatch: expected '{avail.benefit_name}'"
             )
 
-        ack_cost, ack_currency = _validate_acknowledged_price(
-            data["acknowledged_cost"],
-            data.get("acknowledged_currency"),
-            avail.pricing,
-            acknowledged_contingent=bool(data.get("acknowledged_contingent", False)),
-        )
+        if (
+            avail.pricing.member_only_unpriced
+            and bool(data.get("acknowledged_member_terms", False))
+            and not from_auto_book
+        ):
+            ack_cost = None
+            ack_currency = None
+        else:
+            ack_cost, ack_currency = _validate_acknowledged_price(
+                data["acknowledged_cost"],
+                data.get("acknowledged_currency"),
+                avail.pricing,
+                acknowledged_contingent=bool(data.get("acknowledged_contingent", False)),
+            )
         if avail.pricing.consumes_contingent and not runtime.allow_contingent_booking:
             raise ServiceValidationError(
                 "Contingent/voucher bookings are disabled in integration options"
@@ -1851,14 +1890,21 @@ async def async_register_services(hass: HomeAssistant) -> None:
             raise ServiceValidationError("requester_id and chat_id are required")
 
         if op_type == "book_appointment":
-            if not call.data.get("benefit_id") or not call.data.get("start_datetime") or not call.data.get("end_datetime"):
+            raw_bid = call.data.get("benefit_id")
+            if raw_bid is not None and int(raw_bid) <= 0:
+                raw_bid = None
+            resolved_bid, _, _ = _resolve_benefit_id(
+                runtime, raw_bid, call.data.get("service_name")
+            )
+            if not resolved_bid or not call.data.get("start_datetime"):
                 raise ServiceValidationError(
-                    "benefit_id, start_datetime, and end_datetime are required"
+                    "benefit_id (or service_name) and start_datetime are required"
                 )
-            bid = int(call.data["benefit_id"])
+            bid = int(resolved_bid)
             req_start = parse_magicline_datetime(call.data["start_datetime"], zone_id)
-            req_end = parse_magicline_datetime(call.data["end_datetime"], zone_id)
-            if not req_start or not req_end:
+            raw_end = call.data.get("end_datetime")
+            req_end = parse_magicline_datetime(raw_end, zone_id) if raw_end else None
+            if not req_start or (raw_end and not req_end):
                 raise ServiceValidationError("Invalid start_datetime or end_datetime")
             try:
                 avail = await runtime.client.async_get_benefit_availability(
@@ -1871,7 +1917,10 @@ async def async_register_services(hass: HomeAssistant) -> None:
                 )
             except PlanetFitnessError as err:
                 raise HomeAssistantError(f"Error verifying slot: {err}") from err
-            if not avail.pricing.is_bookable_cost_known or avail.pricing.amount is None:
+            if (
+                not avail.pricing.is_bookable_cost_known
+                and not avail.pricing.member_only_unpriced
+            ):
                 raise ServiceValidationError(
                     "Cannot prepare booking: provider price is unknown or service unavailable"
                 )
@@ -1879,14 +1928,25 @@ async def async_register_services(hass: HomeAssistant) -> None:
                 raise ServiceValidationError(
                     "Cannot prepare booking: contingent/voucher bookings are disabled in integration options"
                 )
-            slot = next(
-                (
+            if req_end is not None:
+                slot = next(
+                    (
+                        s
+                        for s in avail.slots
+                        if s.start.astimezone(UTC) == req_start.astimezone(UTC)
+                        and s.end.astimezone(UTC) == req_end.astimezone(UTC)
+                        and s.bookable
+                    ),
+                    None,
+                )
+            else:
+                start_matches = [
                     s
                     for s in avail.slots
-                    if s.start == req_start and s.end == req_end and s.bookable
-                ),
-                None,
-            )
+                    if s.start.astimezone(UTC) == req_start.astimezone(UTC) and s.bookable
+                ]
+                unique_ends = {s.end.astimezone(UTC) for s in start_matches}
+                slot = start_matches[0] if len(unique_ends) == 1 else None
             if slot is None:
                 raise ServiceValidationError("Requested slot is not available")
             duration_min = avail.duration_minutes or max(
@@ -1904,6 +1964,7 @@ async def async_register_services(hass: HomeAssistant) -> None:
                 "acknowledged_cost": format_decimal_amount(avail.pricing.amount) or "0.00",
                 "acknowledged_currency": avail.pricing.currency,
                 "acknowledged_contingent": avail.pricing.consumes_contingent,
+                "acknowledged_member_terms": avail.pricing.member_only_unpriced,
                 "acknowledged_terms": True,
                 "confirm": True,
             }
@@ -2550,7 +2611,8 @@ async def async_register_services(hass: HomeAssistant) -> None:
                     raise ServiceValidationError(
                         "Contingent/voucher bookings are disabled in integration options"
                     )
-            if pricing_raw.get("classification") in ("unknown", "not_available"):
+            is_member_unpriced = bool(pricing_raw.get("member_only_unpriced", False))
+            if pricing_raw.get("classification") in ("unknown", "not_available") and not is_member_unpriced:
                 raise ServiceValidationError(
                     "Selected option has unknown cost or is unavailable"
                 )
@@ -2596,6 +2658,7 @@ async def async_register_services(hass: HomeAssistant) -> None:
                         "acknowledged_cost": pricing_raw.get("amount") or "0.00",
                         "acknowledged_currency": pricing_raw.get("currency"),
                         "acknowledged_contingent": acknowledged_contingent,
+                        "acknowledged_member_terms": is_member_unpriced,
                         "acknowledged_terms": True,
                         "confirm": True,
                     },

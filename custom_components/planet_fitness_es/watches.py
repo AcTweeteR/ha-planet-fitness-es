@@ -229,6 +229,8 @@ def _format_price_spanish(pricing: PricingInfo) -> str:
         base = f"{format_decimal_amount(pricing.amount)} {pricing.currency or ''}".strip()
     elif pricing.classification == CostClassification.CONTINGENT_REQUIRED:
         base = "requiere consumo de bono/prestación limitada"
+    elif pricing.member_only_unpriced:
+        base = "elegible para socio (sin importe indicado en el portal; no especifica si consume cupo)"
     else:
         base = "coste no determinado (requiere comprobación manual)"
     if pricing.consumes_contingent and pricing.classification != CostClassification.CONTINGENT_REQUIRED:
