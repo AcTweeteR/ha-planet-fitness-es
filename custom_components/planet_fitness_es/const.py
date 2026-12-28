@@ -106,8 +106,16 @@ STATIC_CACHE_TTL_HOURS: Final = 6
 # Provider API hard limit verified against miembro.planetfitness.es v4 endpoint
 PROVIDER_MAX_RANGE_DAYS: Final = 7
 
+# Confirmation tokens and temporary watches
+DEFAULT_CONFIRMATION_TTL_SECONDS: Final = 300
+MAX_CONFIRMATION_TTL_SECONDS: Final = 900
+MAX_ACTIVE_CONFIRMATIONS: Final = 50
+MAX_ACTIVE_WATCHES: Final = 10
+MAX_PERSISTED_SLOT_KEYS: Final = 500
+
 # Events
 EVENT_SLOT_AVAILABLE: Final = f"{DOMAIN}_slot_available"
+EVENT_WATCH_MATCHED: Final = f"{DOMAIN}_watch_matched"
 
 # Services
 SERVICE_CHECK_AVAILABILITY: Final = "check_availability"
@@ -117,11 +125,18 @@ SERVICE_GET_ATTENDANCE_SUMMARY: Final = "get_attendance_summary"
 SERVICE_BOOK_APPOINTMENT: Final = "book_appointment"
 SERVICE_BOOK_CLASS: Final = "book_class"
 SERVICE_CANCEL_BOOKING: Final = "cancel_booking"
+SERVICE_PREPARE_OPERATION: Final = "prepare_operation"
+SERVICE_EXECUTE_CONFIRMED_OPERATION: Final = "execute_confirmed_operation"
+SERVICE_CREATE_WATCH: Final = "create_watch"
+SERVICE_LIST_WATCHES: Final = "list_watches"
+SERVICE_CANCEL_WATCH: Final = "cancel_watch"
 
 # Request resilience
 REQUEST_TIMEOUT_SECONDS: Final = 15
 MAX_CONCURRENT_REQUESTS: Final = 3
 MAX_READ_RETRIES: Final = 3
+RECONCILE_READ_RETRIES: Final = 2
+RECONCILE_READ_DELAY_SECONDS: Final = 0.5
 BACKOFF_BASE_SECONDS: Final = 1.0
 BACKOFF_MAX_SECONDS: Final = 30.0
 SESSION_TTL_HOURS: Final = 12

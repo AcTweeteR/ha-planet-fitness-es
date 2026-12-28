@@ -125,73 +125,177 @@ def _ensure_official_url(url: str) -> None:
         raise PlanetFitnessError("Refusing request to non-official host")
 
 
+_FREE_CANCELATION_TYPES: frozenset[str] = frozenset(
+    {
+        "FREE_CANCELATION",
+        "CANCELATION_POSSIBLE",
+        "CANCELATION_ALLOWED",
+        "CANCELATION_AFTER_LATEST_NOT_POSSIBLE",
+    }
+)
+_PENALTY_CANCELATION_TYPES: frozenset[str] = frozenset(
+    {
+        "CANCELATION_WITH_FEE",
+        "CANCELATION_WITH_PENALTY",
+        "LATE_CANCELATION_WITH_FEE",
+        "CANCELATION_AFTER_LATEST_WITH_PENALTY",
+    }
+)
+_FORBIDDEN_CANCELATION_TYPES: frozenset[str] = frozenset(
+    {
+        "CANCELATION_NOT_POSSIBLE",
+        "NOT_CANCELABLE",
+        "CANCELATION_PROHIBITED",
+    }
+)
+_KNOWN_CANCELATION_TYPES: frozenset[str] = (
+    _FREE_CANCELATION_TYPES
+    | _PENALTY_CANCELATION_TYPES
+    | _FORBIDDEN_CANCELATION_TYPES
+)
+
+_FREE_BOOKING_STATES: frozenset[str] = frozenset({"FREE", "NO_CHARGE"})
+_INCLUDED_BOOKING_STATES: frozenset[str] = frozenset(
+    {"MEMBER_ONLY", "INCLUDED", "MEMBER_INCLUDED"}
+)
+_CONTINGENT_BOOKING_STATES: frozenset[str] = frozenset(
+    {"CONTINGENT", "CREDIT", "VOUCHER", "PASS", "REQUIRES_CONTINGENT"}
+)
+
+
+def _extract_money_pair(obj: Any) -> tuple[Decimal | None, str | None, bool]:
+    """Extract (exact_decimal_amount, validated_currency, was_present) without defaulting currency."""
+    if obj is None:
+        return None, None, False
+    if not isinstance(obj, dict):
+        return None, None, True
+    gross = parse_decimal_amount(obj.get("grossPrice")) if "grossPrice" in obj else None
+    amt = parse_decimal_amount(obj.get("amount")) if "amount" in obj else None
+    if gross is not None and amt is not None:
+        final_amt: Decimal | None = max(gross, amt)
+    else:
+        final_amt = gross if gross is not None else amt
+    raw_currency = (
+        obj.get("currency")
+        if obj.get("currency") is not None
+        else obj.get("currencyCode")
+    )
+    return final_amt, parse_currency(raw_currency), True
+
+
 def _parse_pricing_info(
     booking_info: Any,
     *,
     booking_option_type: str | None = None,
-    default_currency: str = "EUR",
 ) -> PricingInfo:
-    """Parse provider pricing strictly; never coerce an unknown price to zero."""
+    """Parse provider pricing strictly; never assume unknown pricing or unknown currency is free."""
+    consumes_contingent = booking_option_type == "USAGE_REQUIRES_CONTINGENT"
+
     if not isinstance(booking_info, dict):
-        if booking_option_type == "USAGE_REQUIRES_CONTINGENT":
+        if consumes_contingent:
             return PricingInfo(
-                classification=CostClassification.INCLUDED_IN_MEMBERSHIP,
-                amount=Decimal("0.00"),
-                currency=default_currency,
+                classification=CostClassification.CONTINGENT_REQUIRED,
+                consumes_contingent=True,
             )
         return PricingInfo(classification=CostClassification.UNKNOWN)
 
-    money = booking_info.get("money")
-    price_tax = booking_info.get("priceAndTaxInformation")
     usable = booking_info.get("usable")
-
-    if isinstance(money, dict):
-        amount = parse_decimal_amount(money.get("amount"))
-        currency = parse_currency(money.get("currency")) or parse_currency(
-            money.get("currencyCode")
-        )
-        if amount is None or currency is None:
-            return PricingInfo(classification=CostClassification.UNKNOWN)
-        classification = (
-            CostClassification.FREE
-            if amount == Decimal("0.00")
-            else CostClassification.PAID
-        )
+    if usable is False:
         return PricingInfo(
-            classification=classification, amount=amount, currency=currency
+            classification=CostClassification.NOT_AVAILABLE,
+            consumes_contingent=consumes_contingent,
         )
 
-    if money is not None:
-        return PricingInfo(classification=CostClassification.UNKNOWN)
+    raw_state = booking_info.get("state")
+    state = (
+        raw_state.strip().upper()
+        if isinstance(raw_state, str) and raw_state.strip()
+        else None
+    )
+    if (
+        state in _CONTINGENT_BOOKING_STATES
+        or booking_info.get("contingent")
+        or booking_info.get("requiresContingent")
+    ):
+        consumes_contingent = True
 
-    if isinstance(price_tax, dict):
-        gross = parse_decimal_amount(
-            price_tax.get("grossPrice") or price_tax.get("amount")
-        )
-        currency = parse_currency(price_tax.get("currency")) or parse_currency(
-            price_tax.get("currencyCode")
-        )
-        if gross is None or currency is None:
-            return PricingInfo(classification=CostClassification.UNKNOWN)
-        classification = (
-            CostClassification.FREE
-            if gross == Decimal("0.00")
-            else CostClassification.PAID
-        )
+    money_amount, money_currency, has_money = _extract_money_pair(
+        booking_info.get("money")
+    )
+    tax_amount, tax_currency, has_tax = _extract_money_pair(
+        booking_info.get("priceAndTaxInformation")
+    )
+
+    if has_money or has_tax:
+        if has_money and (money_amount is None or money_currency is None):
+            return PricingInfo(
+                classification=CostClassification.UNKNOWN,
+                consumes_contingent=consumes_contingent,
+            )
+        if has_tax and (tax_amount is None or tax_currency is None):
+            return PricingInfo(
+                classification=CostClassification.UNKNOWN,
+                consumes_contingent=consumes_contingent,
+            )
+        if has_money and has_tax:
+            if money_currency != tax_currency:
+                return PricingInfo(
+                    classification=CostClassification.UNKNOWN,
+                    consumes_contingent=consumes_contingent,
+                )
+            final_amount = max(money_amount, tax_amount)  # type: ignore[type-var]
+            final_currency = tax_currency
+            tax_included = True
+        elif has_tax:
+            final_amount = tax_amount
+            final_currency = tax_currency
+            tax_included = True
+        else:
+            final_amount = money_amount
+            final_currency = money_currency
+            tax_included = None
+
+        assert final_amount is not None and final_currency is not None
+        if final_amount == Decimal(0) and state in _CONTINGENT_BOOKING_STATES:
+            classification = CostClassification.CONTINGENT_REQUIRED
+        elif final_amount == Decimal(0):
+            classification = CostClassification.FREE
+        else:
+            classification = CostClassification.PAID
         return PricingInfo(
-            classification=classification, amount=gross, currency=currency
+            classification=classification,
+            amount=final_amount,
+            currency=final_currency,
+            consumes_contingent=consumes_contingent,
+            tax_included=tax_included,
         )
 
-    # Explicit membership inclusion verified on miembro.planetfitness.es:
-    # bookingInfo={"state": "MEMBER_ONLY", "money": null, "priceAndTaxInformation": null, "usable": true}
-    if usable is True and price_tax is None:
+    if usable is True and state in _FREE_BOOKING_STATES:
+        return PricingInfo(
+            classification=CostClassification.FREE,
+            amount=Decimal("0.00"),
+            currency=None,
+            consumes_contingent=consumes_contingent,
+        )
+    if usable is True and state in _INCLUDED_BOOKING_STATES:
         return PricingInfo(
             classification=CostClassification.INCLUDED_IN_MEMBERSHIP,
             amount=Decimal("0.00"),
-            currency=default_currency,
+            currency=None,
+            consumes_contingent=consumes_contingent,
+        )
+    if usable is True and state in _CONTINGENT_BOOKING_STATES:
+        return PricingInfo(
+            classification=CostClassification.CONTINGENT_REQUIRED,
+            amount=None,
+            currency=None,
+            consumes_contingent=True,
         )
 
-    return PricingInfo(classification=CostClassification.UNKNOWN)
+    return PricingInfo(
+        classification=CostClassification.UNKNOWN,
+        consumes_contingent=consumes_contingent,
+    )
 
 
 def _extract_resource_ids(entry: dict[str, Any]) -> tuple[int, ...]:
@@ -244,6 +348,7 @@ class PlanetFitnessClient:
             ],
         ] = {}
         self.request_count: int = 0
+        self.last_bookings_truncated: bool = False
 
     @property
     def is_member_mode(self) -> bool:
@@ -758,7 +863,8 @@ class PlanetFitnessClient:
         category_key: str | None = None
         duration_minutes: int | None = None
         usable: bool | None = None
-        pricing = PricingInfo()
+        pricing: PricingInfo | None = None
+        pricing_conflict = False
         upcoming_dt: datetime | None = None
 
         cursor = first_day
@@ -790,7 +896,11 @@ class PlanetFitnessClient:
             if isinstance(booking_info, dict):
                 if isinstance(booking_info.get("usable"), bool):
                     usable = booking_info["usable"]
-                pricing = _parse_pricing_info(booking_info)
+                chunk_pricing = _parse_pricing_info(booking_info)
+                if pricing is None:
+                    pricing = chunk_pricing
+                elif chunk_pricing != pricing:
+                    pricing_conflict = True
             if payload.get("upcomingAppointmentDateTime"):
                 parsed_up = parse_magicline_datetime(
                     payload["upcomingAppointmentDateTime"], zone_id
@@ -859,7 +969,11 @@ class PlanetFitnessClient:
             booking_url=build_portal_url(f"/appointment/{benefit_id}"),
             category_key=category_key,
             usable=usable,
-            pricing=pricing,
+            pricing=(
+                PricingInfo(classification=CostClassification.UNKNOWN)
+                if pricing_conflict or pricing is None
+                else pricing
+            ),
             checked_at=datetime.now(UTC),
         )
 
@@ -1048,7 +1162,9 @@ class PlanetFitnessClient:
 
         today_bars: list[UtilizationHour] = []
         current_pct: int | None = None
+        current_hour: int | None = None
         if isinstance(today_raw, list):
+            parsed_rows: list[tuple[int, int, bool]] = []
             for row in today_raw:
                 if not isinstance(row, dict):
                     continue
@@ -1057,12 +1173,27 @@ class PlanetFitnessClient:
                 if hour is None or not isinstance(pct, (int, float)):
                     continue
                 is_cur = bool(row.get("current"))
-                bar = UtilizationHour(
-                    hour=hour, percentage=round(pct), is_current=is_cur
-                )
-                today_bars.append(bar)
+                rounded = round(pct)
+                parsed_rows.append((hour, rounded, is_cur))
                 if is_cur:
-                    current_pct = bar.percentage
+                    current_pct = rounded
+                    current_hour = hour
+
+            cutoff_hour = (
+                current_hour
+                if current_hour is not None
+                else datetime.now(parse_zone(zone_id)).hour
+            )
+            for hour, rounded, is_cur in parsed_rows:
+                # Magicline fills unreached future hours in /today with a 5% placeholder.
+                today_bars.append(
+                    UtilizationHour(
+                        hour=hour,
+                        percentage=rounded,
+                        is_current=is_cur,
+                        observed=(hour <= cutoff_hour),
+                    )
+                )
 
         active_checkins: int | None = None
         if isinstance(active_raw, dict):
@@ -1087,6 +1218,7 @@ class PlanetFitnessClient:
             normal_limit=normal_limit,
             today_hourly=tuple(sorted(today_bars, key=lambda b: b.hour)),
             historic_weekday_hourly=historic_by_day,
+            measured_at=datetime.now(UTC) if current_pct is not None else None,
         )
 
     @staticmethod
@@ -1283,6 +1415,7 @@ class PlanetFitnessClient:
         if not isinstance(data, list):
             raise PlanetFitnessUnexpectedResponseError("Bookings payload is not a list")
 
+        self.last_bookings_truncated = len(data) >= limit
         bookings: list[MemberBooking] = []
         for item in data:
             if not isinstance(item, dict):
@@ -1298,15 +1431,44 @@ class PlanetFitnessClient:
             if raw_uuid is None:
                 continue
             numeric_id: int | None = None
-            if isinstance(item.get("id"), int):
-                numeric_id = item["id"]
-            elif isinstance(item.get("calendarItemId"), int):
-                numeric_id = item["calendarItemId"]
+            for id_key in ("id", "calendarItemId"):
+                raw_id = item.get(id_key)
+                if isinstance(raw_id, int) and not isinstance(raw_id, bool):
+                    numeric_id = raw_id
+                    break
+                if isinstance(raw_id, str) and raw_id.strip().isdigit():
+                    numeric_id = int(raw_id.strip())
+                    break
 
-            raw_status = str(
-                item.get("customerStatus") or item.get("status") or "BOOKED"
+            # Never coerce a missing status into BOOKED; detect conflicts between customerStatus and status
+            cs_raw = (
+                item["customerStatus"].strip()
+                if isinstance(item.get("customerStatus"), str)
+                and item["customerStatus"].strip()
+                else None
             )
-            booking_status = parse_booking_status(raw_status)
+            st_raw = (
+                item["status"].strip()
+                if isinstance(item.get("status"), str) and item["status"].strip()
+                else None
+            )
+            cs_parsed = parse_booking_status(cs_raw) if cs_raw else None
+            st_parsed = parse_booking_status(st_raw) if st_raw else None
+            if cs_parsed == BookingStatus.CANCELED or st_parsed == BookingStatus.CANCELED:
+                raw_status = cs_raw if cs_parsed == BookingStatus.CANCELED else (st_raw or "CANCELED")
+                booking_status = BookingStatus.CANCELED
+            elif cs_parsed and st_parsed and cs_parsed != st_parsed:
+                raw_status = f"{cs_raw}/{st_raw}"
+                booking_status = BookingStatus.UNKNOWN
+            elif cs_parsed:
+                raw_status = cs_raw or "UNKNOWN"
+                booking_status = cs_parsed
+            elif st_parsed:
+                raw_status = st_raw or "UNKNOWN"
+                booking_status = st_parsed
+            else:
+                raw_status = "UNKNOWN"
+                booking_status = BookingStatus.UNKNOWN
             if not include_canceled and booking_status == BookingStatus.CANCELED:
                 continue
 
@@ -1349,7 +1511,14 @@ class PlanetFitnessClient:
     async def async_get_cancellation_rule(
         self, calendar_item_id: int, zone_id: str = DEFAULT_TIMEZONE
     ) -> CancellationRule:
-        """Strictly inspect cancellation policy; never default unknown policy to allowed."""
+        """Strictly fail-closed cancellation policy evaluator using an explicit allowlist.
+
+        Absence of a prohibition never grants permission:
+        - Missing cancelationType -> INCOMPLETE_INFO (blocked)
+        - Unrecognized cancelationType -> UNKNOWN_POLICY (blocked)
+        - Fee/penalty policy without exact Decimal amount AND valid ISO currency -> INCOMPLETE_INFO (blocked)
+        - Deadline passed (flag or wall-clock comparison) -> DEADLINE_EXPIRED (blocked)
+        """
         try:
             data = await self._request_json(
                 "GET",
@@ -1361,90 +1530,157 @@ class PlanetFitnessClient:
             return CancellationRule(
                 status=CancellationPolicyStatus.COMMUNICATION_ERROR,
                 can_cancel=False,
+                reason="communication_error",
             )
 
         if not isinstance(data, dict) or not data:
             return CancellationRule(
                 status=CancellationPolicyStatus.UNKNOWN_POLICY,
                 can_cancel=False,
+                reason="empty_or_invalid_policy_payload",
             )
 
         cancel_type = (
-            str(data["cancelationType"]).strip().upper()
+            data["cancelationType"].strip().upper()
             if isinstance(data.get("cancelationType"), str)
             and data["cancelationType"].strip()
             else None
         )
         after_deadline = data.get("afterLastPossibleCancelationDate")
-        last_possible = parse_magicline_datetime(
-            data.get("lastPossibleCancelationDate"), zone_id
-        )
+        raw_last_possible = data.get("lastPossibleCancelationDate")
+        last_possible = parse_magicline_datetime(raw_last_possible, zone_id)
 
-        # Require explicit known policy fields; incomplete responses fail closed
-        if cancel_type is None and not isinstance(after_deadline, bool):
+        # Fail closed on malformed/unparseable deadline fields
+        if after_deadline is not None and not isinstance(after_deadline, bool):
             return CancellationRule(
-                status=CancellationPolicyStatus.UNKNOWN_POLICY,
+                status=CancellationPolicyStatus.INCOMPLETE_INFO,
                 can_cancel=False,
-                last_possible_cancelation=last_possible,
+                cancelation_type=cancel_type,
+                reason="invalid_after_deadline_flag",
+            )
+        if raw_last_possible is not None and last_possible is None:
+            return CancellationRule(
+                status=CancellationPolicyStatus.INCOMPLETE_INFO,
+                can_cancel=False,
+                cancelation_type=cancel_type,
+                reason="unparseable_deadline_datetime",
             )
 
-        if cancel_type in (
-            "CANCELATION_NOT_POSSIBLE",
-            "NOT_CANCELABLE",
-            "CANCELATION_PROHIBITED",
-        ):
+        # 1. Missing cancelationType is always incomplete (even if afterLastPossibleCancelationDate=False)
+        if cancel_type is None:
+            return CancellationRule(
+                status=CancellationPolicyStatus.INCOMPLETE_INFO,
+                can_cancel=False,
+                last_possible_cancelation=last_possible,
+                reason="missing_cancelation_type",
+            )
+
+        # 2. Explicit forbidden policies
+        if cancel_type in _FORBIDDEN_CANCELATION_TYPES:
             return CancellationRule(
                 status=CancellationPolicyStatus.FORBIDDEN,
                 can_cancel=False,
                 cancelation_type=cancel_type,
                 last_possible_cancelation=last_possible,
+                reason="policy_forbidden",
             )
 
-        if after_deadline is True:
-            if cancel_type == "CANCELATION_AFTER_LATEST_NOT_POSSIBLE":
-                return CancellationRule(
-                    status=CancellationPolicyStatus.DEADLINE_EXPIRED,
-                    can_cancel=False,
-                    cancelation_type=cancel_type,
-                    last_possible_cancelation=last_possible,
-                )
-            # Late cancellation without explicit penalty-free clearance is blocked
+        # 3. Allowlist check: any unknown/new policy string is blocked fail-closed
+        if cancel_type not in _KNOWN_CANCELATION_TYPES:
+            return CancellationRule(
+                status=CancellationPolicyStatus.UNKNOWN_POLICY,
+                can_cancel=False,
+                cancelation_type=cancel_type,
+                last_possible_cancelation=last_possible,
+                reason=f"unrecognized_policy:{cancel_type}",
+            )
+
+        # 4. Deadline checks (explicit boolean flag AND real wall-clock deadline, inclusive fail-closed)
+        now_local = datetime.now(parse_zone(zone_id))
+        if after_deadline is True or (
+            last_possible is not None and now_local >= last_possible
+        ):
             return CancellationRule(
                 status=CancellationPolicyStatus.DEADLINE_EXPIRED,
                 can_cancel=False,
-                has_penalty=True,
+                has_penalty=(cancel_type in _PENALTY_CANCELATION_TYPES),
                 cancelation_type=cancel_type,
                 last_possible_cancelation=last_possible,
+                reason="deadline_expired",
             )
 
-        # Check explicit penalty indicators
-        penalty_raw = (
-            data.get("penalty")
-            or data.get("cancelationFee")
-            or data.get("fee")
-            or data.get("noShowPenalty")
-        )
+        if (
+            cancel_type == "CANCELATION_AFTER_LATEST_NOT_POSSIBLE"
+            and not isinstance(after_deadline, bool)
+            and last_possible is None
+        ):
+            return CancellationRule(
+                status=CancellationPolicyStatus.INCOMPLETE_INFO,
+                can_cancel=False,
+                cancelation_type=cancel_type,
+                reason="missing_deadline_status",
+            )
+
+        # 5. Inspect ALL penalty fields (never break early so conflicting fees cannot hide)
+        penalty_field_present = False
+        parsed_penalties: list[tuple[Decimal | None, str | None]] = []
+        for key in ("penalty", "cancelationFee", "fee", "noShowPenalty", "feeAmount"):
+            if key not in data or data[key] is None:
+                continue
+            raw_pen = data[key]
+            if isinstance(raw_pen, bool):
+                if raw_pen:
+                    penalty_field_present = True
+                continue
+            penalty_field_present = True
+            if isinstance(raw_pen, dict):
+                p_amt, p_cur, _ = _extract_money_pair(raw_pen)
+            else:
+                p_amt = parse_decimal_amount(raw_pen)
+                p_cur = parse_currency(
+                    data.get("currency") or data.get("penaltyCurrency")
+                )
+            parsed_penalties.append((p_amt, p_cur))
+
         penalty_amount: Decimal | None = None
         penalty_currency: str | None = None
-        has_penalty = False
-        if isinstance(penalty_raw, dict):
-            penalty_amount = parse_decimal_amount(penalty_raw.get("amount"))
-            penalty_currency = parse_currency(penalty_raw.get("currency"))
-            has_penalty = bool(
-                penalty_amount is not None and penalty_amount > Decimal(0)
-            )
-        elif isinstance(penalty_raw, bool):
-            has_penalty = penalty_raw
-        elif penalty_raw is not None:
-            parsed_p = parse_decimal_amount(penalty_raw)
-            if parsed_p is not None and parsed_p > Decimal(0):
-                has_penalty = True
-                penalty_amount = parsed_p
+        if parsed_penalties:
+            unique_penalties = set(parsed_penalties)
+            if len(unique_penalties) > 1:
+                return CancellationRule(
+                    status=CancellationPolicyStatus.INCOMPLETE_INFO,
+                    can_cancel=False,
+                    has_penalty=True,
+                    cancelation_type=cancel_type,
+                    last_possible_cancelation=last_possible,
+                    reason="conflicting_penalty_fields",
+                )
+            penalty_amount, penalty_currency = parsed_penalties[0]
 
-        if cancel_type and "PENALTY" in cancel_type:
-            has_penalty = True
+        implies_penalty = (
+            cancel_type in _PENALTY_CANCELATION_TYPES
+            or penalty_field_present
+            or "FEE" in cancel_type
+            or "PENALTY" in cancel_type
+        )
 
-        if has_penalty:
+        if implies_penalty:
+            # Penalty policy with missing/invalid amount or unknown currency MUST fail closed
+            if (
+                penalty_amount is None
+                or penalty_currency is None
+                or penalty_amount <= Decimal(0)
+            ):
+                return CancellationRule(
+                    status=CancellationPolicyStatus.INCOMPLETE_INFO,
+                    can_cancel=False,
+                    has_penalty=True,
+                    penalty_amount=penalty_amount,
+                    penalty_currency=penalty_currency,
+                    cancelation_type=cancel_type,
+                    last_possible_cancelation=last_possible,
+                    reason="unknown_penalty_amount_or_currency",
+                )
             return CancellationRule(
                 status=CancellationPolicyStatus.ALLOWED_WITH_PENALTY,
                 can_cancel=True,
@@ -1455,6 +1691,7 @@ class PlanetFitnessClient:
                 last_possible_cancelation=last_possible,
             )
 
+        # 6. Explicitly allowlisted penalty-free policy before deadline
         return CancellationRule(
             status=CancellationPolicyStatus.ALLOWED,
             can_cancel=True,

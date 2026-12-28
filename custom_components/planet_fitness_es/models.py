@@ -23,7 +23,9 @@ from .const import (
 
 _ZONED_DT_RE = re.compile(r"^(.+?)(?:\[([^\]]+)\])?$")
 _HHMM_RE = re.compile(r"^(\d{2}):(\d{2})(?::\d{2})?$")
-_CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
+SUPPORTED_CURRENCIES: frozenset[str] = frozenset(
+    {"EUR", "USD", "GBP", "CHF", "PLN", "SEK", "NOK", "DKK", "CZK"}
+)
 
 
 class SlotAvailabilityStatus(StrEnum):
@@ -52,7 +54,9 @@ class CostClassification(StrEnum):
 
     FREE = "free"
     INCLUDED_IN_MEMBERSHIP = "included_in_membership"
+    CONTINGENT_REQUIRED = "contingent_required"
     PAID = "paid"
+    NOT_AVAILABLE = "not_available"
     UNKNOWN = "unknown"
 
 
@@ -79,13 +83,14 @@ class BookingOutcome(StrEnum):
 
 
 class CancellationPolicyStatus(StrEnum):
-    """Strict classification of cancellation policy responses."""
+    """Strict fail-closed classification of cancellation policy responses."""
 
     ALLOWED = "allowed"
     ALLOWED_WITH_PENALTY = "allowed_with_penalty"
     FORBIDDEN = "forbidden"
     DEADLINE_EXPIRED = "deadline_expired"
     UNKNOWN_POLICY = "unknown_policy"
+    INCOMPLETE_INFO = "incomplete_info"
     COMMUNICATION_ERROR = "communication_error"
 
 
@@ -109,24 +114,40 @@ def is_pf_cuts_service(name: str | None, category_key: str | None = None) -> boo
 
 
 def parse_decimal_amount(raw: object) -> Decimal | None:
-    """Parse a finite non-negative monetary amount as Decimal (2 decimal places)."""
+    """Parse a finite non-negative monetary amount as exact Decimal without lossy rounding."""
     if raw is None or isinstance(raw, bool):
         return None
+    text = str(raw).strip()
+    if not text:
+        return None
     try:
-        dec = Decimal(str(raw).strip())
+        dec = Decimal(text)
     except (InvalidOperation, ValueError):
         return None
     if not dec.is_finite() or dec < Decimal(0):
         return None
-    return dec.quantize(Decimal("0.01"))
+    # Preserve exact precision (never round 10.004 -> 10.00); normalize -0 to 0.00
+    if dec == Decimal(0):
+        return Decimal("0.00")
+    return dec
+
+
+def format_decimal_amount(amount: Decimal | None) -> str | None:
+    """Format a Decimal preserving at least 2 decimals without losing sub-cent precision."""
+    if amount is None:
+        return None
+    exp = amount.as_tuple().exponent
+    if isinstance(exp, int) and exp < -2:
+        return format(amount.normalize(), "f")
+    return f"{amount:.2f}"
 
 
 def parse_currency(raw: object) -> str | None:
-    """Validate a 3-letter ISO currency code."""
+    """Validate an explicitly supported 3-letter ISO 4217 currency code."""
     if not isinstance(raw, str):
         return None
     code = raw.strip().upper()
-    return code if _CURRENCY_RE.fullmatch(code) else None
+    return code if code in SUPPORTED_CURRENCIES else None
 
 
 def parse_hhmm_strict(raw: str) -> time | None:
@@ -188,7 +209,7 @@ def parse_magicline_date(raw: str | None) -> date | None:
 
 
 def parse_booking_status(raw: str | None) -> BookingStatus:
-    """Normalize Magicline booking status strings."""
+    """Normalize Magicline booking status strings (missing -> UNKNOWN, never BOOKED)."""
     if not raw or not isinstance(raw, str):
         return BookingStatus.UNKNOWN
     upper = raw.strip().upper()
@@ -229,20 +250,32 @@ class PricingInfo:
     classification: CostClassification = CostClassification.UNKNOWN
     amount: Decimal | None = None
     currency: str | None = None
+    consumes_contingent: bool = False
+    tax_included: bool | None = None
+
+    @property
+    def is_bookable_cost_known(self) -> bool:
+        """Return True only when pricing is definitively known for automated booking."""
+        if self.classification in (
+            CostClassification.FREE,
+            CostClassification.INCLUDED_IN_MEMBERSHIP,
+        ):
+            return self.amount == Decimal(0)
+        if self.classification == CostClassification.PAID:
+            return self.amount is not None and self.currency is not None
+        return False
 
     @property
     def is_known(self) -> bool:
-        return (
-            self.classification != CostClassification.UNKNOWN
-            and self.amount is not None
-            and self.currency is not None
-        )
+        return self.is_bookable_cost_known
 
-    def as_dict(self) -> dict[str, str | None]:
+    def as_dict(self) -> dict[str, str | bool | None]:
         return {
             "classification": self.classification.value,
-            "amount": f"{self.amount:.2f}" if self.amount is not None else None,
+            "amount": format_decimal_amount(self.amount),
             "currency": self.currency,
+            "consumes_contingent": self.consumes_contingent,
+            "tax_included": self.tax_included,
         }
 
 
@@ -403,12 +436,13 @@ class BenefitAvailability:
 
 @dataclass(frozen=True)
 class UtilizationHour:
-    """One hourly utilization bar (distinguishing live today vs historic average)."""
+    """One hourly utilization bar, separating observed live data from historic estimates."""
 
     hour: int
     percentage: int
     is_current: bool = False
     is_historic: bool = False
+    observed: bool = True
 
 
 @dataclass(frozen=True)
@@ -425,6 +459,7 @@ class ClubOccupancy:
     historic_weekday_hourly: dict[str, tuple[UtilizationHour, ...]] = field(
         default_factory=dict
     )
+    measured_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -481,14 +516,14 @@ class MemberBooking:
     benefit_id: int | None = None
     course_id: int | None = None
     resource_ids: tuple[int, ...] = ()
-    status: str = "BOOKED"
-    booking_status: BookingStatus = BookingStatus.BOOKED
+    status: str = "UNKNOWN"
+    booking_status: BookingStatus = BookingStatus.UNKNOWN
     cancelable: bool | None = None
 
 
 @dataclass(frozen=True)
 class CancellationRule:
-    """Strict result of GET /nox/v1/calendar/{id}/cancelationruleinfo."""
+    """Strict fail-closed result of GET /nox/v1/calendar/{id}/cancelationruleinfo."""
 
     status: CancellationPolicyStatus
     can_cancel: bool
@@ -497,6 +532,7 @@ class CancellationRule:
     penalty_currency: str | None = None
     cancelation_type: str | None = None
     last_possible_cancelation: datetime | None = None
+    reason: str | None = None
 
 
 @dataclass(frozen=True)
