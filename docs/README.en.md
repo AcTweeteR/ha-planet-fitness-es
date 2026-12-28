@@ -30,12 +30,12 @@ Independent community integration for **Home Assistant** connecting strictly ove
 | Capability | Public mode | Member mode | Details |
 | --- | --- | --- | --- |
 | **PF Cuts availability** | Yes | Yes (with membership eligibility) | Next slot, slot counts (today / tomorrow / 7d / 14d / horizon up to 28d in <=7d chunks), weekday & time-window filters, official portal link. |
-| **Smart slot alerts** | Yes | Yes (skips already booked slots) | Persisted deduplication across restarts/outages, event grouping, configurable cooldown, 5 alert modes (`preferred`, `any`, `before_next_booking`, `next_days`, `best_only`). |
+| **Smart slot alerts & watches** | Yes | Yes (skips already booked slots) | Persisted deduplication, lossless pending queue during cooldown, event grouping, 5 alert modes, and auto-expiring temporary watches (`create_watch` / `planet_fitness_es_watch_matched`). |
 | **Club opening hours** | Yes | Yes | Exact boundary updates on club timezone (`Europe/Madrid`, `Atlantic/Canary`), CET/CEST DST and holiday closures. |
 | **Group classes** | Yes | Yes | Dedicated `Club classes` calendar and next-class sensor. |
-| **Live & historic occupancy** | If revealed publicly | Yes (when `utilization/reveal=true`) | Live %, level (`low`/`normal`/`high`/`very_high`/`closed`/`not_published`), rolling trend, vs-historic comparison, best training window, and next expected historic hours. |
+| **Live & historic occupancy** | If revealed publicly | Yes (when `utilization/reveal=true`) | Live %, observed today bars separated from future placeholders, rolling trend, vs-historic comparison, 1h/2h/tomorrow best windows, and special holiday hours detection. |
 | **My bookings** | No | Yes | Dedicated `My bookings` calendar and `list_bookings` action. |
-| **Booking & cancellation** | No | Opt-in (disabled by default) | Requires explicit confirmation of club, service/class, schedule, `Decimal` cost & currency, strict fail-closed cancellation policy validation, and post-write reconciliation in `My bookings`. |
+| **Booking, cancellation & confirmations** | No | Opt-in (disabled by default) | Explicit confirmation of club, service/class, schedule, exact `Decimal` cost & currency, strict allowlist fail-closed cancellation policy, two-step single-use `prepare_operation` / `execute_confirmed_operation` tokens, and post-write reconciliation. |
 | **Attendance & membership** | No | Opt-in (disabled by default) | Weekly/30d/yearly visits, streak, days since last visit, and non-sensitive plan/renewal summary. |
 | **Digital QR entry pass** | No | Not exposed on web portal | Use the official *Planet Fitness España II* mobile app. See [Capability Matrix](CAPABILITY_MATRIX.md). |
 

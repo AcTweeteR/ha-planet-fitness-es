@@ -35,11 +35,11 @@ Integración comunitaria e independiente para **Home Assistant** que conecta exc
 | Funcionalidad | Modo público (sin cuenta) | Modo socio (`miembro.planetfitness.es`) | Notas y límites del proveedor |
 | --- | --- | --- | --- |
 | **PF Cuts (próximo hueco, conteo y estado)** | Sí | Sí (incluye elegibilidad de membresía) | Horizonte hasta 28 días en bloques de ≤7 días, desglose hoy / mañana / 7d / 14d, filtros por días y franja horaria, enlace oficial al portal. |
-| **Avisos inteligentes de nuevos huecos** | Sí | Sí (excluye huecos ya reservados) | Evento `planet_fitness_es_slot_available` persistido entre reinicios, agrupación automática, enfriamiento configurable y 5 modos de aviso. |
+| **Avisos inteligentes de nuevos huecos** | Sí | Sí (excluye huecos ya reservados) | Evento `planet_fitness_es_slot_available` con cola pendiente sin pérdida en enfriamiento, agrupación automática, 5 modos y búsquedas temporales (`planet_fitness_es_watch_matched`). |
 | **Calendario de huecos PF Cuts** | Opcional | Opcional | Entidad `calendar` deshabilitada por defecto para ver los turnos libres en el calendario de HA. |
 | **Horarios de apertura y cierre** | Sí | Sí | Transiciones exactas al minuto en zona local del club (`Europe/Madrid`, `Atlantic/Canary`, etc.), cambios CET/CEST y festivos. |
 | **Clases colectivas** | Sí | Sí | Calendario `Clases del club` y sensor de próxima clase con plazas y lista de espera. |
-| **Aforo actual, tendencia e histórico** | Si el club lo publica en abierto | Sí (en clubes con `utilization/reveal=true`) | Porcentaje actual, nivel (`low` / `normal` / `high` / `very_high` / `closed` / `not_published`), tendencia móvil, comparación frente al histórico habitual y mejor franja horaria estimada. |
+| **Aforo actual, tendencia e histórico** | Si el club lo publica en abierto | Sí (en clubes con `utilization/reveal=true`) | Porcentaje real actual, umbrales del club, barras observadas separadas de rellenos futuros, tendencia móvil, comparación histórica y mejores franjas estimadas (1 h, 2 h, mañana). |
 | **Mis reservas** | No | Sí | Calendario `Mis reservas` separado de clases y huecos libres + acción `list_bookings`. |
 | **Reservar y cancelar citas o clases** | No | Opcional (desactivado por defecto) | Requiere opt-in en Opciones, confirmación explícita de club, servicio, horario, importe exacto (`Decimal`) y moneda, validación de política de cancelación y reconciliación en `Mis reservas`. |
 | **Resumen de membresía** | No | Opcional (deshabilitado por defecto) | Plan activo y fecha de renovación (sin datos bancarios ni personales). |
@@ -94,7 +94,9 @@ Integración comunitaria e independiente para **Home Assistant** que conecta exc
 | `planet_fitness_es.get_attendance_summary` | Lectura (con respuesta) | Estadísticas de asistencia semanal, 30 días, anual, racha y días desde la última visita (solo modo socio). |
 | `planet_fitness_es.book_appointment` | Escritura (opt-in) | Reserva cita individual con validación estricta de club, servicio, horario, coste `Decimal`, moneda y reconciliación en `Mis reservas`. |
 | `planet_fitness_es.book_class` | Escritura (opt-in) | Reserva clase colectiva con validación de horario, aforo, precio y distinción estricta entre plaza confirmada (`confirmed`) y lista de espera (`waiting_list`). |
-| `planet_fitness_es.cancel_booking` | Escritura (opt-in) | Cancela una reserva propia tras validar titularidad y política de cancelación completa (bloquea ante política desconocida o vencida). |
+| `planet_fitness_es.cancel_booking` | Escritura (opt-in) | Cancela una reserva propia tras validar titularidad y lista blanca *fail-closed* de políticas de cancelación (bloquea ante política desconocida, incompleta o vencida). |
+| `planet_fitness_es.prepare_operation` / `execute_confirmed_operation` | Confirmación segura (opt-in) | Flujo en dos pasos con token de un solo uso, caducidad corta y vinculación a solicitante/chat + revalidación en vivo de precio y disponibilidad. |
+| `planet_fitness_es.create_watch` / `list_watches` / `cancel_watch` | Búsqueda temporal | Crea, lista o cancela avisos temporales deduplicados con fecha límite y caducidad automática (`planet_fitness_es_watch_matched`). |
 
 ## Privacidad y seguridad
 

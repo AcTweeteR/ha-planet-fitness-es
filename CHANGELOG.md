@@ -2,6 +2,20 @@
 
 Todos los cambios relevantes de este proyecto se documentan en este archivo siguiendo [Versionado Semántico](https://semver.org/lang/es/).
 
+## [0.4.0] — Blindaje fail-closed, cola de avisos sin pérdida, confirmaciones únicas y aforo mejorado
+
+### Correcciones críticas (P0 / P1)
+- **Lista blanca de políticas de cancelación (`async_get_cancellation_rule`)**: bloquea políticas desconocidas (`UNKNOWN_NEW_RULE`), respuestas sin `cancelationType`, fechas límite vencidas y comisiones sin importe `Decimal` o moneda ISO válida (`incomplete_info` / `unknown_policy`). Las cancelaciones con penalización requieren confirmación exacta de importe y moneda.
+- **Prevención de falsas confirmaciones (`_find_matching_booking`, `async_get_bookings`)**: los estados ausentes pasan a `UNKNOWN` (nunca `BOOKED`); identificadores comparables contradictorios devuelven `contradictory` (`outcome=unknown_result`, `confirmed=False`); exclusión de reservas preexistentes, reintentos acotados de solo lectura para consistencia eventual y protección ante listas truncadas (`partial_bookings_list`).
+- **Precios estrictos sin redondeo (`_parse_pricing_info`)**: `{"usable": true}` o estados desconocidos pasan a `unknown` (bloquea escritura automática); añade `contingent_required` y `not_available`; elimina el fallback a `EUR` para importes con moneda desconocida y preserva la precisión exacta `Decimal`.
+- **Cola persistida en enfriamiento (`CutsCoordinator`)**: los huecos nuevos detectados durante el enfriamiento se conservan en `pending_keys` (sobreviviendo a reinicios), se revalidan al vencer el enfriamiento y se entregan agrupados sin perder oportunidades relevantes.
+
+### Nuevas funcionalidades
+- **Flujo seguro de confirmación en dos pasos**: acciones `prepare_operation` y `execute_confirmed_operation` con token de un solo uso, caducidad configurable, vinculación a `requester_id` y `chat_id` y revalidación en vivo.
+- **Búsquedas temporales deduplicadas**: acciones `create_watch`, `list_watches`, `cancel_watch` y evento `planet_fitness_es_watch_matched`.
+- **Aforo verificado con club abierto**: separación de barras observadas hoy frente a rellenos futuros del portal, detección de horarios especiales/festivos, mejores franjas de 1 h / 2 h / mañana y lista `upcoming_classes` en `get_club_status`.
+- **Consultas PF Cuts ampliadas**: `end_date`, `after_datetime`, `exclude_booked`, `group_consecutive` y `last_slot_of_first_day`.
+
 ## [0.3.1] — Ciclo de vida nativo de sesiones aiohttp en Home Assistant
 
 ### Correcciones
