@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import secrets
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any
@@ -40,6 +40,7 @@ from .const import (
     EVENT_WATCH_UNKNOWN_RESULT,
     MAX_ACTIVE_WATCHES,
     MAX_HORIZON_DAYS,
+    MAX_PERSISTED_NOTIFICATIONS,
     MAX_PERSISTED_SLOT_KEYS,
     MAX_PROCESSED_MESSAGE_IDS,
     MAX_WATCH_ACTIVITY_ENTRIES,
@@ -50,27 +51,28 @@ from .models import (
     SLOT_MATCH_MODES,
     AppointmentSlot,
     BenefitAvailability,
+    BookingOutcome,
     BookingsFetchResult,
-    BookingStatus,
     CostClassification,
+    NotificationStatus,
     PricingInfo,
     SelectionPreference,
     SlotFilter,
     WatchMode,
     WatchStatus,
     format_decimal_amount,
-    normalize_text,
     parse_currency,
     parse_decimal_amount,
     parse_hhmm_minutes,
     parse_zone,
 )
+from .reconciliation import reconcile_pending
 
-_WATCH_STORE_VERSION = 2
+_WATCH_STORE_VERSION = 3
 
 
 class _WatchStore(Store[dict[str, Any]]):
-    """Store subclass supporting seamless migration from 0.4.0 (v1) to 0.5.x (v2)."""
+    """Store subclass supporting seamless migration from v1 (0.4.0) and v2 (0.5.x) to v3 (0.6.0)."""
 
     async def _async_migrate_func(
         self,
@@ -78,15 +80,51 @@ class _WatchStore(Store[dict[str, Any]]):
         old_minor_version: int,
         old_data: dict[str, Any],
     ) -> dict[str, Any]:
-        if old_major_version == 1 and isinstance(old_data, dict):
+        if not isinstance(old_data, dict):
             return {
-                "watches": list(old_data.get("watches") or []),
-                "activity": list(old_data.get("activity") or []),
-                "processed_message_ids": list(
-                    old_data.get("processed_message_ids") or []
-                ),
+                "watches": [],
+                "activity": [],
+                "processed_message_ids": [],
+                "notifications": [],
+                "offer_seq": 0,
             }
-        return old_data
+        raw_watches = list(old_data.get("watches") or [])
+        migrated_watches: list[dict[str, Any]] = []
+        now_iso = datetime.now(UTC).isoformat()
+        for item in raw_watches:
+            if not isinstance(item, dict):
+                continue
+            w = dict(item)
+            # Safety on migration: legacy AUTO_BOOK without account_hash or valid pre_auth
+            # must NEVER auto-book silently; downgrade to NOTIFY_AND_SELECT and revoke pre_auth.
+            if w.get("mode") == WatchMode.AUTO_BOOK.value:
+                pa = w.get("pre_authorization")
+                pa_expired = False
+                if isinstance(pa, dict) and isinstance(pa.get("expires_at"), str):
+                    try:
+                        pa_expired = datetime.fromisoformat(pa["expires_at"]) <= datetime.now(UTC)
+                    except ValueError:
+                        pa_expired = True
+                if (
+                    not w.get("account_hash")
+                    or not isinstance(pa, dict)
+                    or not pa.get("account_hash")
+                    or pa_expired
+                ):
+                    w["mode"] = WatchMode.NOTIFY_AND_SELECT.value
+                    if isinstance(pa, dict) and not pa.get("revoked_at"):
+                        pa = dict(pa)
+                        pa["revoked_at"] = now_iso
+                        w["pre_authorization"] = pa
+            migrated_watches.append(w)
+
+        return {
+            "watches": migrated_watches,
+            "activity": list(old_data.get("activity") or []),
+            "processed_message_ids": list(old_data.get("processed_message_ids") or []),
+            "notifications": list(old_data.get("notifications") or []),
+            "offer_seq": int(old_data.get("offer_seq") or 0),
+        }
 
 _TERMINAL_STATUSES: frozenset[WatchStatus] = frozenset(
     {
@@ -101,6 +139,10 @@ _DIGIT_EMOJIS = ("1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣
 
 class SlotUnavailableBeforeBookingError(Exception):
     """Raised ONLY when a slot disappeared BEFORE any provider write was sent."""
+
+
+class PreWriteValidationError(Exception):
+    """Raised ONLY when validation failed BEFORE any provider write was sent."""
 
 
 AutoBookCallback = Callable[
@@ -213,7 +255,7 @@ def _format_date_es(d: date) -> str:
 
 @dataclass
 class PreAuthorization:
-    """Persistent, revocable, single-purpose pre-authorization for AUTO_BOOK watches."""
+    """Persistent, revocable, single-purpose logical pre-authorization for AUTO_BOOK watches."""
 
     auth_id: str
     watch_id: str
@@ -227,6 +269,9 @@ class PreAuthorization:
     end_date: date
     time_from: str
     time_to: str
+    weekdays: tuple[str, ...] = ALL_WEEKDAYS
+    match_mode: str = SLOT_MATCH_MODE_FULL
+    zone_id: str = DEFAULT_TIMEZONE
     max_cost_amount: Decimal = Decimal("0.00")
     authorized_currency: str = "EUR"
     allow_contingent: bool = False
@@ -258,8 +303,14 @@ class PreAuthorization:
         pricing: PricingInfo,
         allow_entry_auto_booking: bool,
         allow_entry_contingent: bool,
+        allow_entry_booking_writes: bool = True,
+        requester_id: str | None = None,
+        chat_id: str | None = None,
+        slot: AppointmentSlot | None = None,
     ) -> tuple[bool, str | None]:
-        """Validate every scope, economic, contingent, and lifecycle invariant."""
+        """Validate every stored scope, identity, window, economic, contingent, and lifecycle invariant."""
+        if not allow_entry_booking_writes:
+            return False, "booking_writes_disabled_in_options"
         if not allow_entry_auto_booking:
             return False, "auto_booking_disabled_in_options"
         if self.revoked_at is not None:
@@ -270,7 +321,7 @@ class PreAuthorization:
             return False, "authorization_expired"
         if self.entry_id != entry_id:
             return False, "entry_mismatch"
-        if self.account_hash and account_hash and self.account_hash != account_hash:
+        if (self.account_hash or account_hash) and self.account_hash != account_hash:
             return False, "account_mismatch"
         if self.studio_id != studio_id:
             return False, "studio_mismatch"
@@ -278,6 +329,28 @@ class PreAuthorization:
             return False, "service_mismatch"
         if not self.requester_id or not self.chat_id:
             return False, "missing_requester_or_chat"
+        if requester_id is not None and requester_id.strip() != self.requester_id.strip():
+            return False, "requester_mismatch"
+        if chat_id is not None and chat_id.strip() != self.chat_id.strip():
+            return False, "chat_mismatch"
+
+        if slot is not None:
+            if slot.studio_id != self.studio_id:
+                return False, "studio_mismatch"
+            if self.benefit_id is not None and slot.benefit_id != self.benefit_id:
+                return False, "service_mismatch"
+            tz = parse_zone(self.zone_id)
+            slot_day = slot.start.astimezone(tz).date()
+            if slot_day < self.start_date or slot_day > self.end_date:
+                return False, "date_outside_authorized_scope"
+            auth_filter = SlotFilter(
+                weekdays=self.weekdays,
+                time_from=self.time_from,
+                time_to=self.time_to,
+                match_mode=self.match_mode,
+            )
+            if not auth_filter.matches(slot, zone_id=self.zone_id):
+                return False, "time_outside_authorized_scope"
 
         # Strict contingent check independent of monetary amount
         if pricing.consumes_contingent:
@@ -289,12 +362,11 @@ class PreAuthorization:
         if pricing.classification == CostClassification.NOT_AVAILABLE:
             return False, "service_not_available"
         if pricing.classification == CostClassification.CONTINGENT_REQUIRED:
-            if pricing.amount is not None and pricing.amount > self.max_cost_amount:
+            if pricing.amount is None or pricing.currency is None:
+                return False, "unknown_cost"
+            if pricing.amount > self.max_cost_amount:
                 return False, "cost_exceeds_authorized_max"
-            if (
-                pricing.currency is not None
-                and pricing.currency != self.authorized_currency
-            ):
+            if pricing.currency != self.authorized_currency:
                 return False, "currency_mismatch"
             return True, None
         if not pricing.is_bookable_cost_known or pricing.amount is None:
@@ -325,8 +397,11 @@ class PreAuthorization:
             "chat_id": self.chat_id,
             "start_date": self.start_date.isoformat(),
             "end_date": self.end_date.isoformat(),
+            "weekdays": list(self.weekdays),
             "time_from": self.time_from,
             "time_to": self.time_to,
+            "match_mode": self.match_mode,
+            "zone_id": self.zone_id,
             "max_cost_amount": format_decimal_amount(self.max_cost_amount) or "0.00",
             "authorized_currency": self.authorized_currency,
             "allow_contingent": self.allow_contingent,
@@ -345,9 +420,21 @@ class PreAuthorization:
     def from_storage(cls, raw: dict[str, Any]) -> PreAuthorization | None:
         try:
             max_cost = parse_decimal_amount(raw.get("max_cost_amount", "0.00"))
-            cur = parse_currency(raw.get("authorized_currency", "EUR")) or "EUR"
-            if max_cost is None:
+            cur = parse_currency(raw.get("authorized_currency", "EUR"))
+            if max_cost is None or cur is None:
                 return None
+            raw_days = raw.get("weekdays")
+            if raw_days is None:
+                weekdays = ALL_WEEKDAYS
+            elif isinstance(raw_days, list):
+                weekdays = tuple(d for d in raw_days if d in ALL_WEEKDAYS)
+                if not weekdays or len(weekdays) != len(raw_days):
+                    return None
+            else:
+                return None
+            mm = str(raw.get("match_mode") or SLOT_MATCH_MODE_FULL)
+            if mm not in SLOT_MATCH_MODES:
+                mm = SLOT_MATCH_MODE_FULL
             return cls(
                 auth_id=str(raw["auth_id"]),
                 watch_id=str(raw["watch_id"]),
@@ -363,8 +450,11 @@ class PreAuthorization:
                 chat_id=str(raw["chat_id"]),
                 start_date=date.fromisoformat(str(raw["start_date"])),
                 end_date=date.fromisoformat(str(raw["end_date"])),
+                weekdays=weekdays,
                 time_from=str(raw["time_from"]),
                 time_to=str(raw["time_to"]),
+                match_mode=mm,
+                zone_id=str(raw.get("zone_id") or DEFAULT_TIMEZONE),
                 max_cost_amount=max_cost,
                 authorized_currency=cur,
                 allow_contingent=bool(raw.get("allow_contingent", False)),
@@ -457,6 +547,8 @@ class SelectionContext:
     conditions_summary: str
     state: str = "open"  # open | selected | expired | invalidated
     message_id: str | None = None
+    reference: str = ""
+    account_hash: str | None = None
 
     def is_open(self, now_utc: datetime) -> bool:
         return self.state == "open" and now_utc < self.expires_at and bool(self.options)
@@ -464,12 +556,29 @@ class SelectionContext:
     def option_by_index(self, idx: int) -> PresentedOption | None:
         return next((o for o in self.options if o.index == idx), None)
 
-    def option_by_hhmm(self, hhmm: str) -> PresentedOption | None:
-        target = hhmm.strip()
+    def options_matching_hhmm(
+        self, hhmm: str, alternative_hhmm: str | None = None
+    ) -> list[PresentedOption]:
+        """Return every option starting at hhmm (or alternative_hhmm for spoken 12h)."""
+        targets = [hhmm.strip()]
+        if alternative_hhmm and alternative_hhmm.strip() not in targets:
+            targets.append(alternative_hhmm.strip())
+        found: list[PresentedOption] = []
+        seen_idx: set[int] = set()
         for opt in self.options:
-            if opt.local_time_label.startswith(target):
-                return opt
-        return None
+            if opt.index not in seen_idx and any(
+                opt.local_time_label.startswith(t) for t in targets
+            ):
+                seen_idx.add(opt.index)
+                found.append(opt)
+        return found
+
+    def option_by_hhmm(
+        self, hhmm: str, alternative_hhmm: str | None = None
+    ) -> PresentedOption | None:
+        """Return the matching option ONLY when unambiguous (exactly 1 match)."""
+        matches = self.options_matching_hhmm(hhmm, alternative_hhmm)
+        return matches[0] if len(matches) == 1 else None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -483,6 +592,8 @@ class SelectionContext:
             "conditions_summary": self.conditions_summary,
             "state": self.state,
             "message_id": self.message_id,
+            "reference": self.reference,
+            "account_hash": self.account_hash,
         }
 
     @classmethod
@@ -505,6 +616,87 @@ class SelectionContext:
                 conditions_summary=str(raw.get("conditions_summary") or ""),
                 state=str(raw.get("state") or "open"),
                 message_id=raw.get("message_id"),
+                reference=str(raw.get("reference") or ""),
+                account_hash=raw.get("account_hash"),
+            )
+        except (KeyError, ValueError, TypeError):
+            return None
+
+
+@dataclass
+class WatchNotificationRecord:
+    """Bounded persistent notification delivery record for reliable WhatsApp delivery."""
+
+    notification_id: str
+    watch_id: str
+    event_type: str
+    chat_id: str | None
+    requester_id: str | None
+    message_text: str
+    created_at: datetime
+    expires_at: datetime | None = None
+    selection_context_id: str | None = None
+    reference: str | None = None
+    status: NotificationStatus = NotificationStatus.PENDING
+    attempts: int = 0
+    last_error: str | None = None
+    bridge_message_id: str | None = None
+    updated_at: datetime | None = None
+
+    def as_dict(self, *, include_private: bool = True) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "notification_id": self.notification_id,
+            "watch_id": self.watch_id,
+            "event_type": self.event_type,
+            "reference": self.reference,
+            "selection_context_id": self.selection_context_id,
+            "status": self.status.value,
+            "attempts": self.attempts,
+            "last_error": self.last_error,
+            "created_at": self.created_at.isoformat(),
+            "expires_at": self.expires_at.isoformat() if self.expires_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+        }
+        if include_private:
+            out["chat_id"] = self.chat_id
+            out["requester_id"] = self.requester_id
+            out["message_text"] = self.message_text
+            out["bridge_message_id"] = self.bridge_message_id
+        return out
+
+    @classmethod
+    def from_storage(cls, raw: dict[str, Any]) -> WatchNotificationRecord | None:
+        try:
+            st_raw = str(raw.get("status") or NotificationStatus.PENDING.value)
+            status = (
+                NotificationStatus(st_raw)
+                if st_raw in {s.value for s in NotificationStatus}
+                else NotificationStatus.PENDING
+            )
+            return cls(
+                notification_id=str(raw["notification_id"]),
+                watch_id=str(raw["watch_id"]),
+                event_type=str(raw["event_type"]),
+                chat_id=raw.get("chat_id"),
+                requester_id=raw.get("requester_id"),
+                message_text=str(raw.get("message_text") or ""),
+                created_at=datetime.fromisoformat(str(raw["created_at"])),
+                expires_at=(
+                    datetime.fromisoformat(str(raw["expires_at"]))
+                    if raw.get("expires_at")
+                    else None
+                ),
+                selection_context_id=raw.get("selection_context_id"),
+                reference=raw.get("reference"),
+                status=status,
+                attempts=max(0, int(raw.get("attempts", 0))),
+                last_error=raw.get("last_error"),
+                bridge_message_id=raw.get("bridge_message_id"),
+                updated_at=(
+                    datetime.fromisoformat(str(raw["updated_at"]))
+                    if raw.get("updated_at")
+                    else None
+                ),
             )
         except (KeyError, ValueError, TypeError):
             return None
@@ -626,6 +818,9 @@ class AutonomousWatch:
     def invalidate_selection(self, reason: str = "invalidated") -> None:
         if self.selection_context is not None and self.selection_context.state == "open":
             self.selection_context.state = reason
+        for ctx in self.selection_history:
+            if ctx.state == "open":
+                ctx.state = reason
 
     def as_dict(self, *, include_private: bool = True) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -887,6 +1082,8 @@ def _build_selection_message(
     watch: AutonomousWatch,
     options: list[PresentedOption],
     pricing: PricingInfo,
+    *,
+    reference: str | None = None,
 ) -> str:
     """Format a clear Spanish WhatsApp/notification message locally (zero LLM)."""
     svc = options[0].service_name if options else (watch.service_name or "PF Cuts")
@@ -925,6 +1122,8 @@ def _build_selection_message(
             lines.append(
                 "¿Quieres que reserve alguna? Puedes responder con el número o la hora."
             )
+        if reference:
+            lines.append(f"Referencia: {reference} (p. ej. «{reference} 1» si hay varias listas).")
     return "\n".join(lines)
 
 
@@ -983,6 +1182,65 @@ class WatchManager:
         self._watches: dict[str, AutonomousWatch] = {}
         self._activity: list[dict[str, Any]] = []
         self._processed_message_ids: list[str] = []
+        self._inflight_message_ids: set[str] = set()
+        self._notifications: list[WatchNotificationRecord] = []
+        self._offer_seq: int = 0
+
+    def _allocate_offer_reference(self) -> str:
+        self._offer_seq += 1
+        return f"P{self._offer_seq}"
+
+    def _enqueue_notification(
+        self,
+        *,
+        watch: AutonomousWatch,
+        event_type: str,
+        message_text: str,
+        now_utc: datetime,
+        expires_at: datetime | None = None,
+        selection_context_id: str | None = None,
+        reference: str | None = None,
+    ) -> WatchNotificationRecord:
+        rec = WatchNotificationRecord(
+            notification_id=secrets.token_hex(6),
+            watch_id=watch.watch_id,
+            event_type=event_type,
+            chat_id=watch.chat_id,
+            requester_id=watch.requester_id,
+            message_text=message_text,
+            created_at=now_utc,
+            expires_at=expires_at,
+            selection_context_id=selection_context_id,
+            reference=reference,
+            status=NotificationStatus.PENDING,
+            attempts=0,
+            updated_at=now_utc,
+        )
+        self._notifications.append(rec)
+        if len(self._notifications) > MAX_PERSISTED_NOTIFICATIONS:
+            self._notifications = self._notifications[-MAX_PERSISTED_NOTIFICATIONS:]
+        return rec
+
+    def _expire_due_notifications(self, now_utc: datetime) -> bool:
+        changed = False
+        for rec in self._notifications:
+            if (
+                rec.status in (NotificationStatus.GENERATED, NotificationStatus.PENDING, NotificationStatus.FAILED)
+                and rec.expires_at is not None
+                and now_utc >= rec.expires_at
+            ):
+                rec.status = NotificationStatus.EXPIRED
+                rec.updated_at = now_utc
+                changed = True
+        return changed
+
+    @property
+    def pending_notifications_count(self) -> int:
+        return sum(
+            1
+            for n in self._notifications
+            if n.status in (NotificationStatus.PENDING, NotificationStatus.FAILED)
+        )
 
     @property
     def active_count(self) -> int:
@@ -1001,6 +1259,7 @@ class WatchManager:
         ]
         return {
             "active_watches_count": len(active),
+            "pending_notifications_count": self.pending_notifications_count,
             "watches": active,
             "recent_activity": list(self._activity[-10:]),
         }
@@ -1054,6 +1313,15 @@ class WatchManager:
                 self._processed_message_ids = [
                     str(m) for m in raw["processed_message_ids"][-MAX_PROCESSED_MESSAGE_IDS:]
                 ]
+            if isinstance(raw.get("notifications"), list):
+                self._notifications = [
+                    rec
+                    for item in raw["notifications"][-MAX_PERSISTED_NOTIFICATIONS:]
+                    if isinstance(item, dict)
+                    and (rec := WatchNotificationRecord.from_storage(item)) is not None
+                ]
+            if isinstance(raw.get("offer_seq"), int) and raw["offer_seq"] >= 0:
+                self._offer_seq = raw["offer_seq"]
         self._loaded = True
 
     async def _async_save(self) -> None:
@@ -1071,6 +1339,11 @@ class WatchManager:
                 "processed_message_ids": self._processed_message_ids[
                     -MAX_PROCESSED_MESSAGE_IDS:
                 ],
+                "notifications": [
+                    n.as_dict(include_private=True)
+                    for n in self._notifications[-MAX_PERSISTED_NOTIFICATIONS:]
+                ],
+                "offer_seq": self._offer_seq,
             }
         )
 
@@ -1079,13 +1352,95 @@ class WatchManager:
             self._watches.clear()
             self._activity.clear()
             self._processed_message_ids.clear()
+            self._notifications.clear()
+            self._offer_seq = 0
             await self._store.async_remove()
+
+    async def async_list_notifications(
+        self,
+        *,
+        status: NotificationStatus | None = None,
+        now_utc: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        async with self._lock:
+            await self.async_load()
+            ts = now_utc or datetime.now(UTC)
+            if self._expire_due_notifications(ts):
+                await self._async_save()
+            return [
+                n.as_dict(include_private=True)
+                for n in self._notifications
+                if status is None or n.status == status
+            ]
+
+    async def async_acknowledge_notification(
+        self,
+        notification_id: str,
+        *,
+        status: NotificationStatus,
+        bridge_message_id: str | None = None,
+        error: str | None = None,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        """Update persistent delivery state and optionally bind outbound message_id."""
+        nid = notification_id.strip()
+        async with self._lock:
+            await self.async_load()
+            ts = now_utc or datetime.now(UTC)
+            self._expire_due_notifications(ts)
+            rec = next((n for n in self._notifications if n.notification_id == nid), None)
+            if rec is None:
+                return None
+            if rec.status == NotificationStatus.DELIVERED:
+                return rec.as_dict(include_private=True)
+            if rec.status == NotificationStatus.EXPIRED:
+                return rec.as_dict(include_private=True)
+            rec.attempts += 1
+            rec.status = status
+            rec.last_error = error
+            rec.updated_at = ts
+            if bridge_message_id and bridge_message_id.strip():
+                mid = bridge_message_id.strip()
+                rec.bridge_message_id = mid
+                if rec.selection_context_id:
+                    w = self._watches.get(rec.watch_id)
+                    if w is not None:
+                        all_ctxs = [
+                            c
+                            for c in (w.selection_context, *w.selection_history)
+                            if c is not None
+                        ]
+                        dup = any(
+                            c.message_id == mid
+                            for ow in self._watches.values()
+                            for c in (ow.selection_context, *ow.selection_history)
+                            if c is not None
+                        )
+                        if not dup:
+                            target_ctx = next(
+                                (c for c in all_ctxs if c.context_id == rec.selection_context_id),
+                                None,
+                            )
+                            if target_ctx is not None and target_ctx.message_id is None:
+                                target_ctx.message_id = mid
+            await self._async_save()
+            return rec.as_dict(include_private=True)
 
     def _expire_due_watches(self, now_utc: datetime) -> list[dict[str, Any]]:
         expired_events: list[dict[str, Any]] = []
+        self._expire_due_notifications(now_utc)
         for w in self._watches.values():
             if w.is_terminal:
                 continue
+            # Never expire a watch with an in-flight or uncertain booking awaiting reconciliation!
+            if w.pending_booking is not None or w.status in (
+                WatchStatus.BOOKING_IN_PROGRESS,
+                WatchStatus.UNKNOWN_RESULT,
+            ):
+                continue
+            for hist_ctx in w.selection_history:
+                if hist_ctx.state == "open" and now_utc >= hist_ctx.expires_at:
+                    hist_ctx.state = "expired"
             if (
                 w.selection_context
                 and w.selection_context.state == "open"
@@ -1105,10 +1460,17 @@ class WatchManager:
                     f"({w.studio_name}, {_format_date_es(w.end_date)} {w.time_from}-{w.time_to})."
                 )
                 self._record_activity("expired", w, msg, now_utc=now_utc)
+                nrec = self._enqueue_notification(
+                    watch=w,
+                    event_type=EVENT_WATCH_EXPIRED,
+                    message_text=msg,
+                    now_utc=now_utc,
+                )
                 expired_events.append(
                     {
                         "event_type": EVENT_WATCH_EXPIRED,
                         "payload": {
+                            "notification_id": nrec.notification_id,
                             "watch_id": w.watch_id,
                             "label": w.label,
                             "entry_id": w.entry_id,
@@ -1130,22 +1492,60 @@ class WatchManager:
         adaptive_enabled: bool = True,
         max_horizon_days: int = MAX_HORIZON_DAYS,
     ) -> int:
-        """Compute adaptive PF Cuts polling interval without wasting HTTP calls."""
+        """Compute adaptive PF Cuts polling interval using real elapsed time (DST-aware)."""
         if not adaptive_enabled:
             return default_interval
+        now_utc = now_local.astimezone(UTC)
         today = now_local.date()
         max_queryable_day = today + timedelta(days=max_horizon_days - 1)
         min_interval: int | None = None
         for w in self._watches.values():
             if not w.is_running:
                 continue
-            # Ignore watches completely outside the queryable horizon (no pointless HTTP!)
             if w.start_date > max_queryable_day:
                 continue
-            days_until = max(0, (w.start_date - today).days)
-            if days_until <= 2:
+            tz = parse_zone(w.zone_id)
+            from_min = parse_hhmm_minutes(w.time_from)
+            if from_min is None:
+                from_min = 0
+            to_min = parse_hhmm_minutes(w.time_to)
+            if to_min is None or w.time_to.strip() == DEFAULT_CUTS_TIME_TO:
+                to_min = 24 * 60
+            overnight = to_min < from_min
+
+            first_d = max(w.start_date, today)
+            last_d = min(w.end_date, max_queryable_day)
+            earliest_wait_sec: float | None = None
+            cursor = first_d
+            while cursor <= last_d:
+                day_code = ALL_WEEKDAYS[cursor.weekday()]
+                if day_code in w.weekdays:
+                    win_start_local = datetime.combine(
+                        cursor, time(from_min // 60, from_min % 60), tzinfo=tz
+                    )
+                    end_d = cursor + timedelta(days=1) if overnight else cursor
+                    if to_min >= 24 * 60:
+                        win_end_local = datetime.combine(
+                            end_d, time(23, 59, 59), tzinfo=tz
+                        )
+                    else:
+                        win_end_local = datetime.combine(
+                            end_d, time(to_min // 60, to_min % 60), tzinfo=tz
+                        )
+                    if win_end_local.astimezone(UTC) > now_utc:
+                        wait_sec = max(
+                            0.0,
+                            (win_start_local.astimezone(UTC) - now_utc).total_seconds(),
+                        )
+                        earliest_wait_sec = wait_sec
+                        break
+                cursor += timedelta(days=1)
+
+            if earliest_wait_sec is None:
+                continue
+            if earliest_wait_sec <= 48 * 3600:
                 cand = ADAPTIVE_POLL_NEAR_MINUTES
-            elif days_until <= 7:
+            elif earliest_wait_sec <= 7 * 24 * 3600:
                 cand = ADAPTIVE_POLL_MID_MINUTES
             else:
                 cand = ADAPTIVE_POLL_FAR_MINUTES
@@ -1180,21 +1580,41 @@ class WatchManager:
     def has_processed_message_id(self, message_id: str | None) -> bool:
         if not message_id or not message_id.strip():
             return False
-        return message_id.strip() in self._processed_message_ids
+        mid = message_id.strip()
+        return mid in self._processed_message_ids or mid in self._inflight_message_ids
 
-    async def async_mark_message_processed(self, message_id: str | None) -> None:
+    async def async_claim_message_id(self, message_id: str | None) -> bool:
+        """Atomically claim a message_id under lock; returns False if duplicate/in-flight."""
+        if not message_id or not message_id.strip():
+            return True
+        mid = message_id.strip()
+        async with self._lock:
+            await self.async_load()
+            if mid in self._processed_message_ids or mid in self._inflight_message_ids:
+                return False
+            self._inflight_message_ids.add(mid)
+            return True
+
+    async def async_release_message_id(
+        self, message_id: str | None, *, persist: bool
+    ) -> None:
+        """Finalize or release an in-flight message_id claim."""
         if not message_id or not message_id.strip():
             return
         mid = message_id.strip()
         async with self._lock:
             await self.async_load()
-            if mid not in self._processed_message_ids:
+            self._inflight_message_ids.discard(mid)
+            if persist and mid not in self._processed_message_ids:
                 self._processed_message_ids.append(mid)
                 if len(self._processed_message_ids) > MAX_PROCESSED_MESSAGE_IDS:
                     self._processed_message_ids = self._processed_message_ids[
                         -MAX_PROCESSED_MESSAGE_IDS:
                     ]
                 await self._async_save()
+
+    async def async_mark_message_processed(self, message_id: str | None) -> None:
+        await self.async_release_message_id(message_id, persist=True)
 
     async def async_list(
         self,
@@ -1306,12 +1726,15 @@ class WatchManager:
                     account_hash=self._account_hash,
                     studio_id=self._studio_id,
                     benefit_id=benefit_id,
-                    requester_id=normalize_text(requester_id),
-                    chat_id=normalize_text(chat_id),
+                    requester_id=requester_id.strip(),
+                    chat_id=chat_id.strip(),
                     start_date=start_date,
                     end_date=end_date,
+                    weekdays=weekdays,
                     time_from=time_from,
                     time_to=time_to,
+                    match_mode=match_mode,
+                    zone_id=self._zone_id,
                     max_cost_amount=max_cost_amount,
                     authorized_currency=authorized_currency,
                     allow_contingent=allow_contingent,
@@ -1390,6 +1813,10 @@ class WatchManager:
             w = self._watches.get(watch_id.strip())
             if w is None or w.is_terminal:
                 raise ValueError(f"Active watch not found: {watch_id}")
+            if w.status == WatchStatus.BOOKING_IN_PROGRESS or w.pending_booking is not None:
+                raise ValueError(
+                    "Cannot update watch while a booking is in progress or pending reconciliation"
+                )
 
             new_start = start_date if start_date is not None else w.start_date
             new_end = end_date if end_date is not None else w.end_date
@@ -1469,6 +1896,8 @@ class WatchManager:
                     WatchStatus.ACTION_REQUIRED,
                 ):
                     w.status = WatchStatus.WAITING_FOR_AVAILABILITY
+            else:
+                w.invalidate_selection("invalidated")
 
             self._record_activity(
                 "updated",
@@ -1488,7 +1917,15 @@ class WatchManager:
             w = self._watches.get(watch_id.strip())
             if w is None or w.is_terminal:
                 raise ValueError(f"Active watch not found: {watch_id}")
+            if w.pending_booking is not None or w.status in (
+                WatchStatus.BOOKING_IN_PROGRESS,
+                WatchStatus.UNKNOWN_RESULT,
+            ):
+                raise ValueError(
+                    "Cannot pause watch while a booking is in progress or awaiting reconciliation"
+                )
             w.status = WatchStatus.PAUSED
+            w.invalidate_selection("invalidated")
             self._record_activity("paused", w, "Búsqueda pausada", now_utc=ts)
             await self._async_save()
             return w
@@ -1502,6 +1939,13 @@ class WatchManager:
             w = self._watches.get(watch_id.strip())
             if w is None or w.is_terminal:
                 raise ValueError(f"Active watch not found: {watch_id}")
+            if w.pending_booking is not None or w.status in (
+                WatchStatus.BOOKING_IN_PROGRESS,
+                WatchStatus.UNKNOWN_RESULT,
+            ):
+                raise ValueError(
+                    "Watch has an unconfirmed booking operation; check Mis reservas before resuming"
+                )
             if w.expires_at <= ts:
                 w.status = WatchStatus.EXPIRED
                 w.finished_reason = "expired"
@@ -1530,12 +1974,19 @@ class WatchManager:
             w = self._watches.get(watch_id.strip())
             if w is None or w.is_terminal:
                 raise ValueError(f"Active watch not found: {watch_id}")
-            if w.requester_id and normalize_text(requester_id) != normalize_text(
-                w.requester_id
+            if w.pending_booking is not None or w.status in (
+                WatchStatus.BOOKING_IN_PROGRESS,
+                WatchStatus.UNKNOWN_RESULT,
             ):
+                raise ValueError(
+                    "Cannot authorize auto-booking while an uncertain booking operation is pending"
+                )
+            if w.requester_id and requester_id.strip() != w.requester_id.strip():
                 raise ValueError("Only the watch requester can authorize auto-booking")
-            w.requester_id = requester_id
-            w.chat_id = chat_id
+            if w.chat_id and chat_id.strip() != w.chat_id.strip():
+                w.invalidate_selection("invalidated")
+            w.requester_id = requester_id.strip()
+            w.chat_id = chat_id.strip()
             w.mode = WatchMode.AUTO_BOOK
             w.pre_authorization = PreAuthorization(
                 auth_id=secrets.token_hex(8),
@@ -1544,12 +1995,15 @@ class WatchManager:
                 account_hash=w.account_hash,
                 studio_id=w.studio_id,
                 benefit_id=w.benefit_id,
-                requester_id=normalize_text(requester_id),
-                chat_id=normalize_text(chat_id),
+                requester_id=requester_id.strip(),
+                chat_id=chat_id.strip(),
                 start_date=w.start_date,
                 end_date=w.end_date,
+                weekdays=w.weekdays,
                 time_from=w.time_from,
                 time_to=w.time_to,
+                match_mode=w.match_mode,
+                zone_id=w.zone_id,
                 max_cost_amount=max_cost_amount,
                 authorized_currency=authorized_currency,
                 allow_contingent=allow_contingent,
@@ -1606,6 +2060,13 @@ class WatchManager:
             w = self._watches.get(watch_id.strip())
             if w is None or w.is_terminal:
                 return False
+            if w.pending_booking is not None or w.status in (
+                WatchStatus.BOOKING_IN_PROGRESS,
+                WatchStatus.UNKNOWN_RESULT,
+            ):
+                raise ValueError(
+                    "Cannot cancel watch while a booking is in progress or awaiting reconciliation"
+                )
             w.status = WatchStatus.CANCELED
             w.finished_reason = "canceled_by_user"
             w.invalidate_selection("invalidated")
@@ -1622,11 +2083,16 @@ class WatchManager:
             await self.async_load()
             ts = now_utc or datetime.now(UTC)
             canceled_ids: list[str] = []
-            norm_req = normalize_text(requester_id) if requester_id else None
+            clean_req = requester_id.strip() if requester_id and requester_id.strip() else None
             for w in self._watches.values():
                 if w.is_terminal:
                     continue
-                if norm_req and w.requester_id and normalize_text(w.requester_id) != norm_req:
+                if w.pending_booking is not None or w.status in (
+                    WatchStatus.BOOKING_IN_PROGRESS,
+                    WatchStatus.UNKNOWN_RESULT,
+                ):
+                    continue
+                if clean_req and w.requester_id and w.requester_id.strip() != clean_req:
                     continue
                 w.status = WatchStatus.CANCELED
                 w.finished_reason = "canceled_by_user"
@@ -1640,15 +2106,46 @@ class WatchManager:
             return canceled_ids
 
     async def async_attach_message_id(
-        self, watch_id: str, message_id: str
+        self,
+        watch_id: str,
+        message_id: str,
+        *,
+        context_id: str | None = None,
     ) -> bool:
-        """Link an outbound WhatsApp message ID to the active selection context for quoted replies."""
+        """Bind an outbound WhatsApp message ID uniquely and immutably to one selection context."""
+        mid = message_id.strip() if isinstance(message_id, str) else ""
+        if not mid:
+            return False
         async with self._lock:
             await self.async_load()
             w = self._watches.get(watch_id.strip())
             if w is None or w.selection_context is None:
                 return False
-            w.selection_context.message_id = message_id.strip()
+
+            # Reject duplicate message_id already bound to any context across all watches
+            for other in self._watches.values():
+                for ctx in (other.selection_context, *other.selection_history):
+                    if ctx is not None and ctx.message_id == mid:
+                        return False
+
+            if context_id is not None:
+                cid = context_id.strip()
+                all_ctxs = [
+                    ctx
+                    for ctx in (w.selection_context, *w.selection_history)
+                    if ctx is not None
+                ]
+                target = next((c for c in all_ctxs if c.context_id == cid), None)
+                if target is None or target.message_id is not None:
+                    return False
+                target.message_id = mid
+                await self._async_save()
+                return True
+
+            # Without context_id, refuse delayed ack if multiple contexts exist on this watch
+            if w.selection_history or w.selection_context.message_id is not None:
+                return False
+            w.selection_context.message_id = mid
             await self._async_save()
             return True
 
@@ -1684,7 +2181,11 @@ class WatchManager:
             await self._async_save()
 
     async def async_mark_selection_declined(
-        self, watch_id: str, *, now_utc: datetime | None = None
+        self,
+        watch_id: str,
+        *,
+        context_id: str | None = None,
+        now_utc: datetime | None = None,
     ) -> None:
         async with self._lock:
             await self.async_load()
@@ -1692,8 +2193,20 @@ class WatchManager:
             w = self._watches.get(watch_id.strip())
             if w is None or w.is_terminal:
                 return
-            w.invalidate_selection("invalidated")
-            w.status = WatchStatus.WAITING_FOR_AVAILABILITY
+            if context_id is not None:
+                cid = context_id.strip()
+                for ctx in (w.selection_context, *w.selection_history):
+                    if ctx is not None and ctx.context_id == cid and ctx.state == "open":
+                        ctx.state = "invalidated"
+                still_open = any(
+                    ctx is not None and ctx.is_open(ts)
+                    for ctx in (w.selection_context, *w.selection_history)
+                )
+                if not still_open:
+                    w.status = WatchStatus.WAITING_FOR_AVAILABILITY
+            else:
+                w.invalidate_selection("invalidated")
+                w.status = WatchStatus.WAITING_FOR_AVAILABILITY
             self._record_activity(
                 "selection_declined", w, "Opciones descartadas; continúa buscando", now_utc=ts
             )
@@ -1714,6 +2227,9 @@ class WatchManager:
             w = self._watches.get(watch_id.strip())
             if w is None:
                 return
+            # Never regress a confirmed BOOKED terminal watch back to a non-booked state
+            if w.status == WatchStatus.BOOKED and status != WatchStatus.BOOKED:
+                return
             w.status = status
             if reason is not None:
                 w.finished_reason = reason
@@ -1727,7 +2243,7 @@ class WatchManager:
         *,
         now_utc: datetime | None = None,
     ) -> list[dict[str, Any]]:
-        """Reconcile any watch interrupted mid-booking (e.g. Core restart) before retrying."""
+        """Reconcile interrupted/uncertain booking operations using strict unified evidence."""
         emitted: list[dict[str, Any]] = []
         async with self._lock:
             await self.async_load()
@@ -1735,48 +2251,59 @@ class WatchManager:
             in_prog = [
                 w
                 for w in self._watches.values()
-                if w.status == WatchStatus.BOOKING_IN_PROGRESS
+                if (
+                    w.status == WatchStatus.BOOKING_IN_PROGRESS
+                    or (
+                        w.status == WatchStatus.UNKNOWN_RESULT
+                        and w.pending_booking is not None
+                    )
+                )
             ]
             if not in_prog:
                 return emitted
             try:
                 fetch = await reconcile_bookings()
             except Exception:
-                # Keep BOOKING_IN_PROGRESS / UNKNOWN_RESULT without issuing duplicate writes
+                # Keep BOOKING_IN_PROGRESS / UNKNOWN_RESULT & pending_booking untouched!
                 return emitted
 
             changed = False
             for w in in_prog:
-                pb = w.pending_booking or {}
-                raw_start = pb.get("start")
-                raw_end = pb.get("end")
-                bid = pb.get("benefit_id")
-                matched = next(
-                    (
-                        b
-                        for b in fetch.bookings
-                        if b.booking_status != BookingStatus.CANCELED
-                        and (raw_start is None or b.start.isoformat() == raw_start)
-                        and (raw_end is None or b.end.isoformat() == raw_end)
-                        and (bid is None or b.benefit_id is None or b.benefit_id == bid)
-                    ),
-                    None,
+                prev_status = w.status
+                pb = w.pending_booking
+                outcome, matched = (
+                    reconcile_pending(
+                        fetch,
+                        pb,
+                        entry_id=self._entry_id,
+                        account_hash=self._account_hash,
+                    )
+                    if isinstance(pb, dict)
+                    else (BookingOutcome.UNKNOWN_RESULT, None)
                 )
-                if matched is not None:
+                if outcome == BookingOutcome.CONFIRMED and matched is not None:
                     w.status = WatchStatus.BOOKED
                     w.finished_reason = "reconciled_after_restart"
                     w.booked_booking_id = matched.booking_id
-                    w.booked_slot = pb
+                    w.booked_slot = dict(pb) if isinstance(pb, dict) else None
                     w.pending_booking = None
-                    if w.pre_authorization:
+                    w.invalidate_selection("selected")
+                    if w.pre_authorization and w.pre_authorization.consumed_at is None:
                         w.pre_authorization.bookings_made += 1
                         w.pre_authorization.consumed_at = ts
-                    msg = f"✅ Reserva confirmada tras reconexión: {w.label}."
+                    msg = f"✅ Reserva confirmada tras comprobación en Mis reservas: {w.label}."
                     self._record_activity("booked", w, msg, now_utc=ts)
+                    nrec = self._enqueue_notification(
+                        watch=w,
+                        event_type=EVENT_WATCH_BOOKED,
+                        message_text=msg,
+                        now_utc=ts,
+                    )
                     emitted.append(
                         {
                             "event_type": EVENT_WATCH_BOOKED,
                             "payload": {
+                                "notification_id": nrec.notification_id,
                                 "watch_id": w.watch_id,
                                 "label": w.label,
                                 "entry_id": w.entry_id,
@@ -1788,32 +2315,87 @@ class WatchManager:
                             },
                         }
                     )
-                else:
-                    # Never fire a blind second write after an interrupted write
-                    w.status = WatchStatus.UNKNOWN_RESULT
-                    w.finished_reason = "interrupted_during_booking"
-                    w.pending_booking = None
-                    msg = (
-                        f"⚠️ Búsqueda '{w.label}' detenida por seguridad: el reinicio ocurrió "
-                        "durante una reserva. Comprueba Mis reservas antes de reanudar."
+                    changed = True
+                elif outcome in (BookingOutcome.WAITING_LIST, BookingOutcome.PENDING):
+                    # Explicit non-confirmed state: NEVER mark booked, KEEP pending_booking
+                    w.status = WatchStatus.ACTION_REQUIRED
+                    w.finished_reason = outcome.value
+                    w.invalidate_selection("invalidated")
+                    if w.pre_authorization and w.pre_authorization.consumed_at is None:
+                        w.pre_authorization.bookings_made += 1
+                        w.pre_authorization.consumed_at = ts
+                    label_es = (
+                        "en lista de espera"
+                        if outcome == BookingOutcome.WAITING_LIST
+                        else "pendiente de confirmación"
                     )
-                    self._record_activity("unknown_result", w, msg, now_utc=ts)
+                    msg = (
+                        f"⏳ La reserva de «{w.label}» aparece {label_es} en Planet Fitness "
+                        "(no confirmada). He detenido nuevos intentos para evitar duplicados."
+                    )
+                    self._record_activity(outcome.value, w, msg, now_utc=ts)
+                    nrec = self._enqueue_notification(
+                        watch=w,
+                        event_type=EVENT_WATCH_ACTION_REQUIRED,
+                        message_text=msg,
+                        now_utc=ts,
+                    )
                     emitted.append(
                         {
-                            "event_type": EVENT_WATCH_UNKNOWN_RESULT,
+                            "event_type": EVENT_WATCH_ACTION_REQUIRED,
                             "payload": {
+                                "notification_id": nrec.notification_id,
                                 "watch_id": w.watch_id,
                                 "label": w.label,
                                 "entry_id": w.entry_id,
                                 "club_name": w.studio_name,
+                                "outcome": outcome.value,
+                                "reason": outcome.value,
                                 "requester_id": w.requester_id,
                                 "chat_id": w.chat_id,
-                                "reason": "interrupted_during_booking",
                                 "message_text": msg,
                             },
                         }
                     )
-                changed = True
+                    changed = True
+                else:
+                    # Indeterminate / canceled / incomplete: NEVER clear pending_booking!
+                    w.status = WatchStatus.UNKNOWN_RESULT
+                    w.finished_reason = (
+                        "canceled_or_not_found"
+                        if outcome == BookingOutcome.REJECTED
+                        else "interrupted_during_booking"
+                    )
+                    if prev_status != WatchStatus.UNKNOWN_RESULT:
+                        msg = (
+                            f"⚠️ No he podido confirmar si Planet Fitness ha registrado la reserva "
+                            f"de «{w.label}». He detenido los nuevos intentos para evitar duplicados "
+                            "y sigo comprobando Mis reservas."
+                        )
+                        self._record_activity("unknown_result", w, msg, now_utc=ts)
+                        nrec = self._enqueue_notification(
+                            watch=w,
+                            event_type=EVENT_WATCH_UNKNOWN_RESULT,
+                            message_text=msg,
+                            now_utc=ts,
+                        )
+                        emitted.append(
+                            {
+                                "event_type": EVENT_WATCH_UNKNOWN_RESULT,
+                                "payload": {
+                                    "notification_id": nrec.notification_id,
+                                    "watch_id": w.watch_id,
+                                    "label": w.label,
+                                    "entry_id": w.entry_id,
+                                    "club_name": w.studio_name,
+                                    "reason": w.finished_reason,
+                                    "requester_id": w.requester_id,
+                                    "chat_id": w.chat_id,
+                                    "message_text": msg,
+                                },
+                            }
+                        )
+                        changed = True
             if changed:
                 await self._async_save()
             return emitted
@@ -1823,37 +2405,61 @@ class WatchManager:
         *,
         chat_id: str,
         quoted_message_id: str | None = None,
+        reference: str | None = None,
         now_utc: datetime | None = None,
     ) -> list[AutonomousWatch]:
-        """Return watches in a chat that have an open selection or actionable context."""
+        """Return watch views bound to exact open selection contexts (never cross-falling back)."""
         async with self._lock:
             await self.async_load()
             ts = now_utc or datetime.now(UTC)
-            norm_chat = normalize_text(chat_id)
-            matches: list[AutonomousWatch] = []
+            clean_chat = chat_id.strip()
+            if not clean_chat:
+                return []
+
+            # Empty quoted_message_id string signals unrecoverable quote -> never fallback!
+            if quoted_message_id is not None and not quoted_message_id.strip():
+                return []
+            clean_quote = quoted_message_id.strip() if quoted_message_id is not None else None
+            clean_ref = reference.strip().upper() if reference is not None else None
+            if reference is not None and not clean_ref:
+                return []
+
+            matched_pairs: list[tuple[AutonomousWatch, SelectionContext]] = []
             for w in self._watches.values():
-                if w.is_terminal:
-                    continue
-                if not w.chat_id or normalize_text(w.chat_id) != norm_chat:
-                    continue
-                if (
-                    quoted_message_id
-                    and w.selection_context
-                    and w.selection_context.message_id == quoted_message_id.strip()
-                    and w.selection_context.is_open(ts)
+                if w.is_terminal or w.status in (
+                    WatchStatus.PAUSED,
+                    WatchStatus.BOOKING_IN_PROGRESS,
+                    WatchStatus.UNKNOWN_RESULT,
                 ):
-                    return [w]
-                if w.selection_context and w.selection_context.is_open(ts):
-                    matches.append(w)
-            return sorted(
-                matches,
-                key=lambda x: (
-                    x.selection_context.presented_at
-                    if x.selection_context
-                    else x.created_at
-                ),
-                reverse=True,
-            )
+                    continue
+                if w.pending_booking is not None:
+                    continue
+                if self._account_hash and w.account_hash != self._account_hash:
+                    continue
+                if not w.chat_id or w.chat_id.strip() != clean_chat:
+                    continue
+
+                all_ctxs = [
+                    c
+                    for c in (w.selection_context, *w.selection_history)
+                    if c is not None and c.is_open(ts)
+                ]
+                for ctx in all_ctxs:
+                    if ctx.chat_id and ctx.chat_id.strip() != clean_chat:
+                        continue
+                    if self._account_hash and ctx.account_hash and ctx.account_hash != self._account_hash:
+                        continue
+                    if clean_quote is not None and ctx.message_id != clean_quote:
+                        continue
+                    if clean_ref is not None and ctx.reference.upper() != clean_ref:
+                        continue
+                    matched_pairs.append((w, ctx))
+
+            matched_pairs.sort(key=lambda pair: pair[1].presented_at, reverse=True)
+            return [
+                replace(w, selection_context=ctx)
+                for w, ctx in matched_pairs
+            ]
 
     async def async_evaluate(
         self,
@@ -1865,6 +2471,7 @@ class WatchManager:
         entry_id: str | None,
         next_booking_start: datetime | None = None,
         next_check_at: datetime | None = None,
+        allow_booking_writes: bool = True,
         allow_auto_booking: bool = False,
         allow_contingent_booking: bool = False,
         auto_book_callback: AutoBookCallback | None = None,
@@ -1886,6 +2493,7 @@ class WatchManager:
         auto_book_candidates: list[
             tuple[AutonomousWatch, BenefitAvailability, AppointmentSlot]
         ] = []
+        claimed_slot_keys: set[str] = set()
 
         async with self._lock:
             await self.async_load()
@@ -1896,9 +2504,13 @@ class WatchManager:
             for watch in list(self._watches.values()):
                 if not watch.is_running:
                     continue
-                if watch.status in (
-                    WatchStatus.BOOKING_IN_PROGRESS,
-                    WatchStatus.UNKNOWN_RESULT,
+                if (
+                    watch.pending_booking is not None
+                    or watch.status
+                    in (
+                        WatchStatus.BOOKING_IN_PROGRESS,
+                        WatchStatus.UNKNOWN_RESULT,
+                    )
                 ):
                     continue
 
@@ -1932,6 +2544,7 @@ class WatchManager:
                         watch.service_name = watch.service_name or avail.benefit_name
                         watch.expires_at = compute_watch_expiry(
                             end_date=watch.end_date,
+                            time_from=watch.time_from,
                             time_to=watch.time_to,
                             zone_id=watch.zone_id,
                             match_mode=watch.match_mode,
@@ -1974,6 +2587,9 @@ class WatchManager:
                 # --- AUTO_BOOK MODE ---
                 if watch.mode == WatchMode.AUTO_BOOK:
                     best_avail, best_slot = ranked_all[0]
+                    if best_slot.stable_key in claimed_slot_keys:
+                        # Another watch already claimed this exact slot in this cycle
+                        continue
                     pre_auth = watch.pre_authorization
                     if pre_auth is None:
                         ok_auth, auth_err = False, "missing_pre_authorization"
@@ -1985,8 +2601,12 @@ class WatchManager:
                             studio_id=watch.studio_id,
                             benefit_id=best_avail.benefit_id,
                             pricing=best_avail.pricing,
+                            allow_entry_booking_writes=allow_booking_writes,
                             allow_entry_auto_booking=allow_auto_booking,
                             allow_entry_contingent=allow_contingent_booking,
+                            requester_id=watch.requester_id,
+                            chat_id=watch.chat_id,
+                            slot=best_slot,
                         )
                     if not ok_auth:
                         # Notify ONCE per (slot_key, auth_err) so changed pricing/conditions re-alert
@@ -2007,10 +2627,17 @@ class WatchManager:
                             self._record_activity(
                                 "action_required", watch, msg, now_utc=now_utc
                             )
+                            nrec = self._enqueue_notification(
+                                watch=watch,
+                                event_type=EVENT_WATCH_ACTION_REQUIRED,
+                                message_text=msg,
+                                now_utc=now_utc,
+                            )
                             events.append(
                                 {
                                     "event_type": EVENT_WATCH_ACTION_REQUIRED,
                                     "payload": {
+                                        "notification_id": nrec.notification_id,
                                         "watch_id": watch.watch_id,
                                         "label": watch.label,
                                         "entry_id": entry_id,
@@ -2031,16 +2658,24 @@ class WatchManager:
                         continue
 
                     if auto_book_callback is not None:
-                        # Persist BOOKING_IN_PROGRESS *before* calling provider write!
+                        # Persist BOOKING_IN_PROGRESS + full evidence *before* provider write!
+                        claimed_slot_keys.add(best_slot.stable_key)
                         watch.status = WatchStatus.BOOKING_IN_PROGRESS
                         watch.pending_booking = {
-                            "slot_key": best_slot.stable_key,
+                            "entry_id": entry_id or watch.entry_id,
+                            "account_hash": self._account_hash,
+                            "studio_id": best_slot.studio_id,
                             "benefit_id": best_avail.benefit_id,
+                            "resource_ids": list(best_slot.resource_ids),
+                            "item_type": "APPOINTMENT",
+                            "title": best_avail.benefit_name,
+                            "slot_key": best_slot.stable_key,
                             "service_name": best_avail.benefit_name,
                             "start": best_slot.start.isoformat(),
                             "end": best_slot.end.isoformat(),
                             "raw_start": best_slot.raw_start,
                             "raw_end": best_slot.raw_end,
+                            "exclude_booking_ids": [],
                         }
                         auto_book_candidates.append((watch, best_avail, best_slot))
                     continue
@@ -2077,10 +2712,9 @@ class WatchManager:
                         )
                     )
 
-                msg_text = _build_selection_message(
-                    watch, presented_opts, first_avail.pricing
-                )
                 selection_ctx_id: str | None = None
+                offer_ref: str | None = None
+                sel_expires: datetime | None = None
                 if watch.mode in (WatchMode.NOTIFY_AND_SELECT, WatchMode.BETTER_SLOT):
                     if watch.selection_context is not None:
                         watch.selection_history.append(watch.selection_context)
@@ -2089,6 +2723,7 @@ class WatchManager:
                         now_utc + timedelta(minutes=DEFAULT_SELECTION_TTL_MINUTES),
                         watch.expires_at,
                     )
+                    offer_ref = self._allocate_offer_reference()
                     ctx = SelectionContext(
                         context_id=secrets.token_hex(6),
                         watch_id=watch.watch_id,
@@ -2099,6 +2734,8 @@ class WatchManager:
                         expires_at=sel_expires,
                         conditions_summary=_format_price_spanish(first_avail.pricing),
                         state="open",
+                        reference=offer_ref,
+                        account_hash=self._account_hash,
                     )
                     watch.selection_context = ctx
                     selection_ctx_id = ctx.context_id
@@ -2106,16 +2743,29 @@ class WatchManager:
                 else:
                     watch.status = WatchStatus.MATCHES_FOUND
 
+                msg_text = _build_selection_message(
+                    watch, presented_opts, first_avail.pricing, reference=offer_ref
+                )
                 self._record_activity(
                     "matches_found",
                     watch,
                     f"{len(presented_opts)} cita(s) disponible(s) — {presented_opts[0].local_date_label} {presented_opts[0].local_time_label}",
                     now_utc=now_utc,
                 )
+                nrec = self._enqueue_notification(
+                    watch=watch,
+                    event_type=EVENT_WATCH_MATCHED,
+                    message_text=msg_text,
+                    now_utc=now_utc,
+                    expires_at=sel_expires,
+                    selection_context_id=selection_ctx_id,
+                    reference=offer_ref,
+                )
                 events.append(
                     {
                         "event_type": EVENT_WATCH_MATCHED,
                         "payload": {
+                            "notification_id": nrec.notification_id,
                             "watch_id": watch.watch_id,
                             "label": watch.label,
                             "mode": watch.mode.value,
@@ -2130,6 +2780,7 @@ class WatchManager:
                             "pricing": first_avail.pricing.as_dict(),
                             "slots_count": len(presented_opts),
                             "selection_context_id": selection_ctx_id,
+                            "reference": offer_ref,
                             "requester_id": watch.requester_id,
                             "chat_id": watch.chat_id,
                             "message_text": msg_text,
@@ -2139,7 +2790,17 @@ class WatchManager:
                 )
 
             if changed or auto_book_candidates:
-                await self._async_save()
+                try:
+                    await self._async_save()
+                except Exception:
+                    # If persistence fails BEFORE any write, revert in-memory BOOKING_IN_PROGRESS
+                    # and refuse to dispatch any provider write (fail-closed D18).
+                    for watch, _, _ in auto_book_candidates:
+                        w = self._watches.get(watch.watch_id)
+                        if w is not None:
+                            w.status = WatchStatus.WAITING_FOR_AVAILABILITY
+                            w.pending_booking = None
+                    raise
 
         # Execute AUTO_BOOK writes outside the watch store lock to prevent deadlocks
         for watch, avail, slot in auto_book_candidates:
@@ -2160,23 +2821,78 @@ class WatchManager:
                         )
                         await self._async_save()
                 continue
-            except Exception as err:
+            except PreWriteValidationError as err:
                 err_text = str(err)
                 async with self._lock:
                     w = self._watches.get(watch.watch_id)
                     if w is not None:
                         w.pending_booking = None
                         w.status = WatchStatus.ACTION_REQUIRED
+                        w.finished_reason = f"pre_write_blocked:{err_text[:120]}"
                         msg = (
-                            f"⚠️ No se pudo completar la reserva automática de '{w.label}': {err_text}"
+                            f"⚠️ Reserva automática de «{w.label}» bloqueada antes de enviar "
+                            f"al proveedor ({err_text})."
                         )
-                        self._record_activity(
-                            "booking_failed", w, msg, now_utc=now_utc
+                        self._record_activity("action_required", w, msg, now_utc=now_utc)
+                        nrec = self._enqueue_notification(
+                            watch=w,
+                            event_type=EVENT_WATCH_ACTION_REQUIRED,
+                            message_text=msg,
+                            now_utc=now_utc,
                         )
                         events.append(
                             {
-                                "event_type": EVENT_WATCH_BOOKING_FAILED,
+                                "event_type": EVENT_WATCH_ACTION_REQUIRED,
                                 "payload": {
+                                    "notification_id": nrec.notification_id,
+                                    "watch_id": w.watch_id,
+                                    "label": w.label,
+                                    "entry_id": entry_id,
+                                    "club_name": club_name,
+                                    "reason": err_text,
+                                    "requester_id": w.requester_id,
+                                    "chat_id": w.chat_id,
+                                    "message_text": msg,
+                                },
+                            }
+                        )
+                        await self._async_save()
+                continue
+            except asyncio.CancelledError:
+                # Task canceled mid-write: keep pending_booking and block retries!
+                w = self._watches.get(watch.watch_id)
+                if w is not None:
+                    w.status = WatchStatus.UNKNOWN_RESULT
+                    w.finished_reason = "task_canceled_during_booking"
+                raise
+            except Exception as err:
+                err_text = str(err)
+                # Conservative fail-closed: an arbitrary exception may have occurred AFTER POST!
+                # NEVER clear pending_booking and NEVER allow automatic retries on subsequent polls!
+                async with self._lock:
+                    w = self._watches.get(watch.watch_id)
+                    if w is not None:
+                        w.status = WatchStatus.UNKNOWN_RESULT
+                        w.finished_reason = f"post_write_error:{err_text[:120]}"
+                        msg = (
+                            f"⚠️ No he podido confirmar si Planet Fitness ha registrado la reserva "
+                            f"de «{w.label}». He detenido los nuevos intentos para evitar duplicados "
+                            "y sigo comprobando Mis reservas."
+                        )
+                        self._record_activity(
+                            "unknown_result", w, msg, now_utc=now_utc
+                        )
+                        nrec = self._enqueue_notification(
+                            watch=w,
+                            event_type=EVENT_WATCH_UNKNOWN_RESULT,
+                            message_text=msg,
+                            now_utc=now_utc,
+                        )
+                        events.append(
+                            {
+                                "event_type": EVENT_WATCH_UNKNOWN_RESULT,
+                                "payload": {
+                                    "notification_id": nrec.notification_id,
                                     "watch_id": w.watch_id,
                                     "label": w.label,
                                     "entry_id": entry_id,
@@ -2197,8 +2913,8 @@ class WatchManager:
                 w = self._watches.get(watch.watch_id)
                 if w is None:
                     continue
-                w.pending_booking = None
                 if confirmed and outcome in ("confirmed", "already_exists"):
+                    w.pending_booking = None
                     w.status = WatchStatus.BOOKED
                     w.finished_reason = outcome
                     w.booked_booking_id = res.get("booking_id")
@@ -2213,10 +2929,17 @@ class WatchManager:
                         w.pre_authorization.consumed_at = now_utc
                     msg = _build_booked_message(w, avail, slot)
                     self._record_activity("booked", w, msg, now_utc=now_utc)
+                    nrec = self._enqueue_notification(
+                        watch=w,
+                        event_type=EVENT_WATCH_BOOKED,
+                        message_text=msg,
+                        now_utc=now_utc,
+                    )
                     events.append(
                         {
                             "event_type": EVENT_WATCH_BOOKED,
                             "payload": {
+                                "notification_id": nrec.notification_id,
                                 "watch_id": w.watch_id,
                                 "label": w.label,
                                 "entry_id": entry_id,
@@ -2234,23 +2957,72 @@ class WatchManager:
                             },
                         }
                     )
-                elif outcome == "unknown_result":
-                    # Stop further writes immediately until uncertainty is resolved!
-                    w.status = WatchStatus.UNKNOWN_RESULT
-                    w.finished_reason = str(res.get("reason") or "unknown_result")
-                    msg = (
-                        f"⚠️ Resultado indeterminado al intentar reservar '{w.label}'. "
-                        "He detenido nuevas reservas automáticas por seguridad; comprueba Mis reservas."
+                elif outcome in ("pending", "waiting_list"):
+                    # Keep pending_booking & consume pre_auth so no 2nd booking fires!
+                    if w.pre_authorization is not None and w.pre_authorization.consumed_at is None:
+                        w.pre_authorization.bookings_made += 1
+                        w.pre_authorization.consumed_at = now_utc
+                    w.status = WatchStatus.ACTION_REQUIRED
+                    w.finished_reason = outcome
+                    label_es = (
+                        "en lista de espera"
+                        if outcome == "waiting_list"
+                        else "pendiente de confirmación"
                     )
-                    self._record_activity("unknown_result", w, msg, now_utc=now_utc)
+                    msg = (
+                        f"⏳ La solicitud de «{w.label}» ha quedado {label_es} en Planet Fitness "
+                        "(no confirmada). He detenido nuevos intentos."
+                    )
+                    self._record_activity(outcome, w, msg, now_utc=now_utc)
+                    nrec = self._enqueue_notification(
+                        watch=w,
+                        event_type=EVENT_WATCH_ACTION_REQUIRED,
+                        message_text=msg,
+                        now_utc=now_utc,
+                    )
                     events.append(
                         {
-                            "event_type": EVENT_WATCH_UNKNOWN_RESULT,
+                            "event_type": EVENT_WATCH_ACTION_REQUIRED,
                             "payload": {
+                                "notification_id": nrec.notification_id,
                                 "watch_id": w.watch_id,
                                 "label": w.label,
                                 "entry_id": entry_id,
                                 "club_name": club_name,
+                                "outcome": outcome,
+                                "reason": outcome,
+                                "requester_id": w.requester_id,
+                                "chat_id": w.chat_id,
+                                "message_text": msg,
+                            },
+                        }
+                    )
+                elif outcome == "rejected":
+                    # Explicit rejection verified against complete list -> safe to clear pending_booking
+                    w.pending_booking = None
+                    w.status = WatchStatus.ACTION_REQUIRED
+                    w.finished_reason = str(res.get("reason") or "rejected")
+                    msg = (
+                        f"⚠️ Planet Fitness rechazó la reserva automática de «{w.label}» "
+                        f"({w.finished_reason})."
+                    )
+                    self._record_activity("booking_failed", w, msg, now_utc=now_utc)
+                    nrec = self._enqueue_notification(
+                        watch=w,
+                        event_type=EVENT_WATCH_BOOKING_FAILED,
+                        message_text=msg,
+                        now_utc=now_utc,
+                    )
+                    events.append(
+                        {
+                            "event_type": EVENT_WATCH_BOOKING_FAILED,
+                            "payload": {
+                                "notification_id": nrec.notification_id,
+                                "watch_id": w.watch_id,
+                                "label": w.label,
+                                "entry_id": entry_id,
+                                "club_name": club_name,
+                                "outcome": outcome,
                                 "reason": w.finished_reason,
                                 "requester_id": w.requester_id,
                                 "chat_id": w.chat_id,
@@ -2259,27 +3031,30 @@ class WatchManager:
                         }
                     )
                 else:
-                    # Non-confirmed write outcomes (pending, waiting_list, rejected):
-                    # consume/revoke pre-auth on pending/waiting_list so a 2nd booking never fires!
-                    if outcome in ("pending", "waiting_list") and w.pre_authorization is not None:
-                        w.pre_authorization.bookings_made += 1
-                        w.pre_authorization.consumed_at = now_utc
-                    w.status = WatchStatus.ACTION_REQUIRED
-                    w.finished_reason = outcome or "booking_not_confirmed"
+                    # unknown_result or unrecognized outcome: KEEP pending_booking & halt writes!
+                    w.status = WatchStatus.UNKNOWN_RESULT
+                    w.finished_reason = str(res.get("reason") or "unknown_result")
                     msg = (
-                        f"⚠️ La reserva automática de '{w.label}' no quedó confirmada "
-                        f"({w.finished_reason})."
+                        f"⚠️ No he podido confirmar si Planet Fitness ha registrado la reserva "
+                        f"de «{w.label}». He detenido los nuevos intentos para evitar duplicados "
+                        "y estoy comprobando Mis reservas."
                     )
-                    self._record_activity("booking_failed", w, msg, now_utc=now_utc)
+                    self._record_activity("unknown_result", w, msg, now_utc=now_utc)
+                    nrec = self._enqueue_notification(
+                        watch=w,
+                        event_type=EVENT_WATCH_UNKNOWN_RESULT,
+                        message_text=msg,
+                        now_utc=now_utc,
+                    )
                     events.append(
                         {
-                            "event_type": EVENT_WATCH_BOOKING_FAILED,
+                            "event_type": EVENT_WATCH_UNKNOWN_RESULT,
                             "payload": {
+                                "notification_id": nrec.notification_id,
                                 "watch_id": w.watch_id,
                                 "label": w.label,
                                 "entry_id": entry_id,
                                 "club_name": club_name,
-                                "outcome": outcome,
                                 "reason": w.finished_reason,
                                 "requester_id": w.requester_id,
                                 "chat_id": w.chat_id,

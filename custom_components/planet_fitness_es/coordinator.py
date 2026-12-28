@@ -130,8 +130,11 @@ class _BasePFCoordinator[T](DataUpdateCoordinator[T]):
     async def _async_update_data(self) -> T:
         now = dt_util.utcnow()
         if self._rate_limit_until is not None and now < self._rate_limit_until:
-            remaining = int((self._rate_limit_until - now).total_seconds())
-            raise UpdateFailed(f"Rate limit cooldown active ({remaining}s remaining)")
+            remaining = max(1.0, (self._rate_limit_until - now).total_seconds())
+            raise UpdateFailed(
+                f"Rate limit cooldown active ({int(remaining)}s remaining)",
+                retry_after=remaining,
+            )
         try:
             data = await self._fetch()
         except PlanetFitnessAuthError as err:
@@ -142,9 +145,9 @@ class _BasePFCoordinator[T](DataUpdateCoordinator[T]):
             raise UpdateFailed(f"Permission denied: {err}") from err
         except PlanetFitnessRateLimitError as err:
             self.last_error_code = "rate_limited"
-            if err.retry_after:
+            if err.retry_after is not None:
                 self._rate_limit_until = now + timedelta(seconds=err.retry_after)
-            raise UpdateFailed(str(err)) from err
+            raise UpdateFailed(str(err), retry_after=err.retry_after) from err
         except PlanetFitnessError as err:
             self.last_error_code = "api_error"
             raise UpdateFailed(str(err)) from err
@@ -775,13 +778,15 @@ class CutsCoordinator(_BasePFCoordinator[dict[int, BenefitAvailability]]):
         poll_mins = self.refresh_adaptive_interval(now_local)
         next_check = now_utc + timedelta(minutes=poll_mins)
         opts = self.config_entry.options if self.config_entry else {}
-        allow_auto = bool(
+        allow_writes = bool(
             self.client.is_member_mode
-            and opts.get(CONF_ALLOW_AUTO_BOOKING, False)
+            and opts.get(CONF_ALLOW_BOOKING_WRITES, False)
+        )
+        allow_auto = bool(
+            allow_writes and opts.get(CONF_ALLOW_AUTO_BOOKING, False)
         )
         allow_cont = bool(
-            self.client.is_member_mode
-            and opts.get(CONF_ALLOW_CONTINGENT_BOOKING, False)
+            allow_writes and opts.get(CONF_ALLOW_CONTINGENT_BOOKING, False)
         )
         reconcile_cb = (
             (lambda: self.client.async_get_bookings_detailed(zone_id=self.zone_id))
@@ -796,6 +801,7 @@ class CutsCoordinator(_BasePFCoordinator[dict[int, BenefitAvailability]]):
             entry_id=self.config_entry.entry_id if self.config_entry else None,
             next_booking_start=next_bk_any,
             next_check_at=next_check,
+            allow_booking_writes=allow_writes,
             allow_auto_booking=allow_auto,
             allow_contingent_booking=allow_cont,
             auto_book_callback=self._auto_book_callback,
@@ -899,7 +905,7 @@ class PlanetFitnessRuntimeData:
     @property
     def allow_auto_booking(self) -> bool:
         return bool(
-            self.is_member_mode
+            self.allow_booking_writes
             and self.club.config_entry is not None
             and self.club.config_entry.options.get(CONF_ALLOW_AUTO_BOOKING, False)
         )
@@ -907,7 +913,7 @@ class PlanetFitnessRuntimeData:
     @property
     def allow_contingent_booking(self) -> bool:
         return bool(
-            self.is_member_mode
+            self.allow_booking_writes
             and self.club.config_entry is not None
             and self.club.config_entry.options.get(CONF_ALLOW_CONTINGENT_BOOKING, False)
         )

@@ -23,6 +23,7 @@ from .const import (
     CONF_ALERT_MAX_DAYS,
     CONF_ALERT_MODE,
     CONF_ALLOW_AUTO_BOOKING,
+    CONF_ALLOW_BOOKING_WRITES,
     CONF_ALLOW_CONTINGENT_BOOKING,
     CONF_CUTS_TIME_FROM,
     CONF_CUTS_TIME_TO,
@@ -117,6 +118,17 @@ async def async_setup_entry(
 ) -> bool:
     """Set up Planet Fitness España from a config entry with isolated cookies."""
     member_mode = is_member_entry(entry)
+    if (
+        member_mode
+        and not entry.options.get(CONF_ALLOW_BOOKING_WRITES, False)
+        and entry.options.get(CONF_ALLOW_AUTO_BOOKING, False)
+    ):
+        _LOGGER.warning(
+            "Planet Fitness España entry %s has allow_auto_booking=True while master "
+            "allow_booking_writes=False; all write operations remain blocked until "
+            "allow_booking_writes is explicitly enabled",
+            entry.entry_id,
+        )
     # auto_cleanup=True automatically detaches this isolated session on config entry unload
     session = async_create_clientsession(
         hass, cookie_jar=aiohttp.CookieJar(unsafe=False)
@@ -241,6 +253,8 @@ async def async_remove_entry(
     await watch_store_v1.async_remove()
     watch_store_v2: Store[dict] = Store(hass, 2, f"{DOMAIN}.{entry.entry_id}.watches")
     await watch_store_v2.async_remove()
+    watch_store_v3: Store[dict] = Store(hass, 3, f"{DOMAIN}.{entry.entry_id}.watches")
+    await watch_store_v3.async_remove()
 
 
 async def _async_reload_entry(

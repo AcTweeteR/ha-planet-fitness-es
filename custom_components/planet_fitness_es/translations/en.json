@@ -83,9 +83,9 @@
           "club_scan_interval": "Club & occupancy polling interval",
           "courses_scan_interval": "Classes polling interval",
           "bookings_scan_interval": "My bookings polling interval",
-          "allow_booking_writes": "Allow immediate confirmed bookings and cancellations",
-          "allow_auto_booking": "Allow autonomous pre-authorized watch auto-booking",
-          "allow_contingent_booking": "Allow booking services that consume limited contingents/vouchers",
+          "allow_booking_writes": "Allow bookings and cancellations (master write permission)",
+          "allow_auto_booking": "Allow autonomous pre-authorized watch auto-booking (requires master write permission)",
+          "allow_contingent_booking": "Allow booking services that consume limited contingents/vouchers (requires master write permission)",
           "enable_attendance": "Enable attendance history polling (privacy-sensitive)"
         }
       }

@@ -2,6 +2,16 @@
 
 Todos los cambios relevantes de este proyecto se documentan en este archivo siguiendo [Versionado Semántico](https://semver.org/lang/es/).
 
+## [0.6.0] — Blindaje de reconciliación, referencias inmutables de oferta, matriz maestra de permisos y cola persistente de avisos
+
+### Correcciones críticas (P0 / P1)
+- **Motor único de reconciliación y recuperación tras reinicio (`reconciliation.py`, `watches.py`, `services.py`)**: unifica la verificación de reservas vivas y recuperadas tras reinicios (`async_reconcile_in_progress`), eliminando falsas confirmaciones en `PENDING`, `WAITING_LIST`, `UNKNOWN` o registros incompletos/contradictorios; retira alias no verificados (`ACTIVE`, `CHECKED_IN`, `ATTENDED`) de `BookingStatus.BOOKED` y exige coincidencia estricta de `resource_ids`, club, servicio, tipo e instante UTC (seguro ante cambio de hora DST).
+- **Selección inequívoca por WhatsApp, mensajes citados y referencias locales (`watches.py`, `services.py`, `reply_parser.py`)**: cada lista presentada conserva su `SelectionContext` inmutable en `selection_history` con referencia corta local (`P1`, `P2`…); responder citando un mensaje antiguo resuelve únicamente esa lista (nunca cae a la más reciente), citar un mensaje ajeno o sin contexto no ejecuta ninguna reserva, y las horas repetidas en días distintos (`16:40` en dos días) solicitan aclaración explícita.
+- **Máquina de estados conservadora y prevención de reservas duplicadas**: persiste `BOOKING_IN_PROGRESS` con evidencia completa antes de cualquier escritura (si falla el disco antes de escribir, aborta); cualquier excepción posterior, `CancelledError` o `UNKNOWN_RESULT` conserva `pending_booking` y bloquea nuevos intentos automáticos y manuales hasta reconciliación de solo lectura.
+- **Protección de transporte HTTP y concurrencia (`api.py`, `services.py`, `coordinator.py`)**: bloquea redirecciones (`allow_redirects=False`) y reintentos silenciosos de transporte en `POST`/`DELETE` mediante middleware de un solo disparo; corrige deadlock al reautenticar 401 concurrentes fuera del semáforo; mantiene fetches compartidos ante cancelación de un waiter; respeta `Retry-After` en segundos o fecha HTTP incluso en refresco manual; reclama `message_id` atómicamente bajo bloqueo y revalida contexto dentro de `_write_lock`.
+- **Matriz maestra de permisos y validación económica estricta (`coordinator.py`, `api.py`, `watches.py`)**: `allow_booking_writes` actúa como permiso maestro obligatorio para todas las escrituras (incluidas `allow_auto_booking` y `allow_contingent_booking`); `PreAuthorization.check_valid` verifica todos los campos almacenados (cuenta, club, servicio, fechas, días, horario, coste, moneda, contingente, titular y chat); `select_watch_slot` exige `confirm=true` explícito.
+- **Cola persistente de entrega de avisos (`list_notifications`, `acknowledge_notification`, `Store v3`)**: persiste cada aviso de búsqueda con estado (`pending`, `accepted_by_bridge`, `delivered`, `failed`, `expired`), caduca automáticamente ofertas vencidas para evitar envíos tardíos tras reconexión del puente, migra `Store v1/v2 → v3` sin reactivar autorizaciones caducadas ni inseguras y mide intervalos adaptativos por tiempo real restante (sensible a DST).
+
 ## [0.5.1] — Migración automática del almacén de búsquedas (`v1 -> v2`)
 
 ### Correcciones

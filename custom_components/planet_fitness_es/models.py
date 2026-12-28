@@ -132,6 +132,17 @@ class SelectionPreference(StrEnum):
     ANY = "any"
 
 
+class NotificationStatus(StrEnum):
+    """Delivery lifecycle states for persistent watch notifications."""
+
+    GENERATED = "generated"
+    PENDING = "pending"
+    ACCEPTED_BY_BRIDGE = "accepted_by_bridge"
+    DELIVERED = "delivered"
+    FAILED = "failed"
+    EXPIRED = "expired"
+
+
 SLOT_MATCH_MODE_FULL = "full"
 SLOT_MATCH_MODE_START_ONLY = "start_only"
 SLOT_MATCH_MODES: frozenset[str] = frozenset(
@@ -269,11 +280,11 @@ def parse_magicline_date(raw: str | None) -> date | None:
 
 
 def parse_booking_status(raw: str | None) -> BookingStatus:
-    """Normalize Magicline booking status strings (missing -> UNKNOWN, never BOOKED)."""
+    """Normalize Magicline booking status strings (missing or unverified -> UNKNOWN)."""
     if not raw or not isinstance(raw, str):
         return BookingStatus.UNKNOWN
     upper = raw.strip().upper()
-    if upper in ("BOOKED", "CONFIRMED", "CHECKED_IN", "ATTENDED", "ACTIVE"):
+    if upper in ("BOOKED", "CONFIRMED"):
         return BookingStatus.BOOKED
     if upper in ("WAITING_LIST", "WAITLIST", "ON_WAITING_LIST"):
         return BookingStatus.WAITING_LIST
@@ -322,6 +333,8 @@ class PricingInfo:
         ):
             return self.amount == Decimal(0)
         if self.classification == CostClassification.PAID:
+            return self.amount is not None and self.currency is not None
+        if self.classification == CostClassification.CONTINGENT_REQUIRED:
             return self.amount is not None and self.currency is not None
         return False
 

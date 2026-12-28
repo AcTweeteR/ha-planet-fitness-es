@@ -8,7 +8,7 @@ context is active for the conversation.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 from .models import normalize_text
@@ -72,27 +72,25 @@ _LAST_RE = re.compile(
 _TIME_RE = re.compile(
     r"^(?:(?:coge|reserva|elige|quiero|ponme)\s+)?(?:(?:la\s+)?(?:de\s+)?(?:las?\s+)?)?([01]?\d|2[0-3]):([0-5]\d)$"
 )
+_SPOKEN_HOUR_RE = re.compile(
+    r"(?:(?:coge|reserva|elige|quiero|ponme)\s+)?(?:la\s+)?de\s+las?\s+"
+    r"(una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce|[1-9]|1[0-2])"
+    r"(?: de la (manana|tarde|noche))?"
+)
+_HOUR_WORDS = (
+    "una", "dos", "tres", "cuatro", "cinco", "seis",
+    "siete", "ocho", "nueve", "diez", "once", "doce",
+)
+_REFERENCE_RE = re.compile(r"(p[0-9a-f]{1,12})\s+(.+)")
 _SINGLE_CONFIRM_PHRASES: frozenset[str] = frozenset(
     {
-        "si",
-        "confirmar",
-        "confirmo",
-        "confirmada",
-        "esa",
-        "ese",
-        "esta",
+        "esa misma",
         "cogela",
         "cogelo",
         "reservala",
         "reservalo",
-        "dale",
-        "vale",
-        "ok",
-        "perfecto",
-        "adelante",
         "si cogela",
         "si reservala",
-        "si por favor",
         "si reservamela",
         "reservamela",
         "pillala",
@@ -103,6 +101,7 @@ _DECLINE_CONTINUE_PHRASES: frozenset[str] = frozenset(
         "no",
         "ninguna",
         "ninguno",
+        "avisame si aparece otra",
         "sigue buscando",
         "seguir buscando",
         "espera",
@@ -158,18 +157,24 @@ class ParsedReply:
     index: int | None = None
     time_hhmm: str | None = None
     raw_normalized: str = ""
+    reference: str | None = None
+    alternative_time: str | None = None
 
 
 def parse_user_reply(text: str | None) -> ParsedReply:
     """Parse short natural Spanish responses locally with zero LLM usage."""
     norm = normalize_text(text)
-    # Strip punctuation EXCEPT ':' so HH:MM times like '16:40' stay intact
+    if not norm or len(norm) > 160 or "?" in norm or "¿" in norm:
+        return ParsedReply(intent="unknown")
     cleaned = norm.replace("\ufe0f", "").replace("\u20e3", "")
-    cleaned = re.sub(r"[?!.,;¡¿]+", " ", cleaned)
-    cleaned = " ".join(cleaned.split())
-    if not cleaned:
-        return ParsedReply(intent="unknown", raw_normalized="")
+    cleaned = " ".join(re.sub(r"[!.,;¡]+", " ", cleaned).split())
+    if match := _REFERENCE_RE.fullmatch(cleaned):
+        return replace(_parse_cleaned(match[2]), reference=match[1].upper())
+    return _parse_cleaned(cleaned)
 
+
+def _parse_cleaned(cleaned: str) -> ParsedReply:
+    """Parse just one intent, rejecting conflicting offer references."""
     # Reject complex modification requests so they pass through to Alfred/LLM
     if any(
         kw in cleaned
@@ -217,6 +222,27 @@ def parse_user_reply(text: str | None) -> ParsedReply:
         return ParsedReply(
             intent="select_index",
             index=int(num_match.group(1)),
+            raw_normalized=cleaned,
+        )
+
+    if match := _SPOKEN_HOUR_RE.fullmatch(cleaned):
+        hour = int(match[1]) if match[1].isdigit() else _HOUR_WORDS.index(match[1]) + 1
+        period = match[2]
+        if hour == 12:
+            if period == "noche":
+                primary, alt = "00:00", None
+            elif period in ("manana", "tarde"):
+                primary, alt = "12:00", None
+            else:
+                primary, alt = "12:00", "00:00"
+        else:
+            am, pm = f"{hour:02d}:00", f"{hour + 12:02d}:00"
+            primary = pm if period in ("tarde", "noche") else am
+            alt = pm if period is None else None
+        return ParsedReply(
+            intent="select_time",
+            time_hhmm=primary,
+            alternative_time=alt,
             raw_normalized=cleaned,
         )
 

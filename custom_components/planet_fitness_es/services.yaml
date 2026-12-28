@@ -794,6 +794,11 @@ select_watch_slot:
       required: true
       selector:
         text:
+    context_id:
+      name: Identificador exacto de la lista presentada (opcional)
+      required: false
+      selector:
+        text:
     option_index:
       name: Número de opción (1..10)
       required: false
@@ -809,8 +814,8 @@ select_watch_slot:
         text:
     confirm:
       name: Confirmación explícita
-      required: false
-      default: true
+      required: true
+      default: false
       selector:
         boolean:
     acknowledged_contingent:
@@ -949,3 +954,50 @@ handle_reply:
       default: false
       selector:
         boolean:
+
+list_notifications:
+  name: Listar cola persistente de avisos de búsquedas
+  description: Devuelve los avisos generados por búsquedas autónomas con su estado de entrega (pending, accepted_by_bridge, delivered, failed, expired) sin repetir reservas.
+  fields:
+    entry_id:
+      name: Entrada de configuración
+      required: false
+      selector:
+        text:
+    status:
+      name: Filtrar por estado de entrega
+      required: false
+      selector:
+        select:
+          options: [generated, pending, accepted_by_bridge, delivered, failed, expired]
+
+acknowledge_notification:
+  name: Actualizar estado de entrega de un aviso
+  description: Registra si un aviso fue aceptado por el puente de mensajería, entregado, fallido o caducado, y opcionalmente asocia su ID de mensaje saliente al contexto de selección.
+  fields:
+    entry_id:
+      name: Entrada de configuración
+      required: false
+      selector:
+        text:
+    notification_id:
+      name: Identificador del aviso
+      required: true
+      selector:
+        text:
+    status:
+      name: Estado de entrega
+      required: true
+      selector:
+        select:
+          options: [generated, pending, accepted_by_bridge, delivered, failed, expired]
+    bridge_message_id:
+      name: ID de mensaje saliente del puente (opcional)
+      required: false
+      selector:
+        text:
+    error:
+      name: Detalle de error técnico resumido (opcional)
+      required: false
+      selector:
+        text:
