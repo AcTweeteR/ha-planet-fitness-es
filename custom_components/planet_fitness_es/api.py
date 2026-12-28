@@ -15,9 +15,11 @@ import base64
 import contextlib
 import json
 import logging
+import math
 import random
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import urlparse
 
@@ -111,13 +113,27 @@ class PlanetFitnessBookingError(PlanetFitnessError):
 
 
 def _parse_retry_after(header_value: str | None) -> float | None:
-    if not header_value:
+    if not header_value or not isinstance(header_value, str):
+        return None
+    raw = header_value.strip()
+    if not raw:
         return None
     try:
-        seconds = float(header_value.strip())
+        seconds = float(raw)
     except ValueError:
+        try:
+            target = parsedate_to_datetime(raw)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if target is None:
+            return None
+        if target.tzinfo is None:
+            target = target.replace(tzinfo=UTC)
+        delta = (target.astimezone(UTC) - datetime.now(UTC)).total_seconds()
+        return max(0.0, delta)
+    if not math.isfinite(seconds) or seconds < 0.0:
         return None
-    return max(0.0, min(seconds, 300.0))
+    return seconds
 
 
 def _ensure_official_url(url: str) -> None:
@@ -156,32 +172,54 @@ _KNOWN_CANCELATION_TYPES: frozenset[str] = (
 )
 
 _FREE_BOOKING_STATES: frozenset[str] = frozenset({"FREE", "NO_CHARGE"})
-_INCLUDED_BOOKING_STATES: frozenset[str] = frozenset(
-    {"MEMBER_ONLY", "INCLUDED", "MEMBER_INCLUDED"}
-)
+# Verified against live Planet Fitness España PF Cuts Hombre/Mujer member payloads
+_INCLUDED_BOOKING_STATES: frozenset[str] = frozenset({"MEMBER_ONLY"})
 _CONTINGENT_BOOKING_STATES: frozenset[str] = frozenset(
     {"CONTINGENT", "CREDIT", "VOUCHER", "PASS", "REQUIRES_CONTINGENT"}
+)
+_CONTINGENT_BOOL_KEYS: tuple[str, ...] = (
+    "contingent",
+    "requiresContingent",
+    "usageRequiresContingent",
+    "consumesContingent",
+    "contingentUsage",
+    "voucherRequired",
 )
 
 
 def _extract_money_pair(obj: Any) -> tuple[Decimal | None, str | None, bool]:
-    """Extract (exact_decimal_amount, validated_currency, was_present) without defaulting currency."""
+    """Extract (exact_decimal_amount, validated_currency, was_present) strictly fail-closed."""
     if obj is None:
         return None, None, False
     if not isinstance(obj, dict):
         return None, None, True
-    gross = parse_decimal_amount(obj.get("grossPrice")) if "grossPrice" in obj else None
-    amt = parse_decimal_amount(obj.get("amount")) if "amount" in obj else None
+    gross: Decimal | None = None
+    if "grossPrice" in obj and obj["grossPrice"] is not None:
+        gross = parse_decimal_amount(obj["grossPrice"])
+        if gross is None:
+            return None, None, True
+    amt: Decimal | None = None
+    if "amount" in obj and obj["amount"] is not None:
+        amt = parse_decimal_amount(obj["amount"])
+        if amt is None:
+            return None, None, True
     if gross is not None and amt is not None:
         final_amt: Decimal | None = max(gross, amt)
     else:
         final_amt = gross if gross is not None else amt
-    raw_currency = (
-        obj.get("currency")
-        if obj.get("currency") is not None
-        else obj.get("currencyCode")
-    )
-    return final_amt, parse_currency(raw_currency), True
+
+    has_cur = "currency" in obj and obj["currency"] is not None
+    has_code = "currencyCode" in obj and obj["currencyCode"] is not None
+    cur_val = parse_currency(obj["currency"]) if has_cur else None
+    code_val = parse_currency(obj["currencyCode"]) if has_code else None
+    if has_cur and cur_val is None:
+        return None, None, True
+    if has_code and code_val is None:
+        return None, None, True
+    if has_cur and has_code and cur_val != code_val:
+        return None, None, True
+    final_currency = cur_val if has_cur else code_val
+    return final_amt, final_currency, True
 
 
 def _parse_pricing_info(
@@ -213,15 +251,18 @@ def _parse_pricing_info(
         if isinstance(raw_state, str) and raw_state.strip()
         else None
     )
-    if (
-        state in _CONTINGENT_BOOKING_STATES
-        or bool(booking_info.get("contingent"))
-        or bool(booking_info.get("requiresContingent"))
-        or bool(booking_info.get("usageRequiresContingent"))
-        or bool(booking_info.get("consumesContingent"))
-        or bool(booking_info.get("contingentUsage"))
-        or bool(booking_info.get("voucherRequired"))
-    ):
+    for key in _CONTINGENT_BOOL_KEYS:
+        if key not in booking_info or booking_info[key] is None:
+            continue
+        val = booking_info[key]
+        if not isinstance(val, bool):
+            return PricingInfo(
+                classification=CostClassification.UNKNOWN,
+                consumes_contingent=True,
+            )
+        if val:
+            consumes_contingent = True
+    if state in _CONTINGENT_BOOKING_STATES:
         consumes_contingent = True
 
     money_amount, money_currency, has_money = _extract_money_pair(
@@ -261,10 +302,22 @@ def _parse_pricing_info(
             tax_included = None
 
         assert final_amount is not None and final_currency is not None
-        if final_amount == Decimal(0) and state in _CONTINGENT_BOOKING_STATES:
-            classification = CostClassification.CONTINGENT_REQUIRED
-        elif final_amount == Decimal(0):
-            classification = CostClassification.FREE
+        if final_amount == Decimal(0):
+            if state in _CONTINGENT_BOOKING_STATES or (
+                consumes_contingent and state is None
+            ):
+                classification = CostClassification.CONTINGENT_REQUIRED
+            elif state in _FREE_BOOKING_STATES:
+                classification = CostClassification.FREE
+            elif state in _INCLUDED_BOOKING_STATES:
+                classification = CostClassification.INCLUDED_IN_MEMBERSHIP
+            else:
+                # Zero amount without a verified free/member/contingent state is UNKNOWN
+                return PricingInfo(
+                    classification=CostClassification.UNKNOWN,
+                    consumes_contingent=consumes_contingent,
+                    tax_included=tax_included,
+                )
         else:
             classification = CostClassification.PAID
         return PricingInfo(
@@ -373,6 +426,14 @@ class PlanetFitnessClient:
         self._bearer_token = None
         self._authenticated_until = None
         self._cookies.clear()
+        pending_tasks = [
+            task for task in self._inflight_availability.values() if not task.done()
+        ]
+        self._inflight_availability.clear()
+        for task in pending_tasks:
+            task.cancel()
+        if pending_tasks:
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
         self.clear_caches()
         if self._owns_session and not self._session.closed:
             detach = getattr(self._session, "detach", None)
@@ -565,86 +626,110 @@ class PlanetFitnessClient:
                 headers["Content-Type"] = "application/json"
 
             timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_SECONDS)
+            req_kwargs: dict[str, Any] = {
+                "params": params,
+                "json": json_body,
+                "headers": headers,
+                "cookies": self._cookies or None,
+                "timeout": timeout,
+            }
+            if is_write:
+                dispatched = False
+
+                async def _one_shot_write_guard(req: Any, handler: Any) -> Any:
+                    nonlocal dispatched
+                    if dispatched:
+                        raise PlanetFitnessError(
+                            "Blocked duplicate transport replay on write request"
+                        )
+                    dispatched = True
+                    return await handler(req)
+
+                req_kwargs["allow_redirects"] = False
+                req_kwargs["middlewares"] = (_one_shot_write_guard,)
+
+            needs_reauth = False
+            retry_sleep: float | None = None
             try:
                 async with self._semaphore:
                     self.request_count += 1
                     async with self._session.request(
-                        method,
-                        url,
-                        params=params,
-                        json=json_body,
-                        headers=headers,
-                        cookies=self._cookies or None,
-                        timeout=timeout,
+                        method, url, **req_kwargs
                     ) as resp:
                         for name, morsel in resp.cookies.items():
                             self._cookies[name] = morsel.value
 
-                        if resp.status == 401:
-                            self._authenticated_until = None
-                            if require_auth and not reauth_attempted and not is_write:
-                                reauth_attempted = True
-                                await self.async_login(
-                                    failed_generation=auth_gen_before
-                                )
-                                continue
-                            raise PlanetFitnessAuthError(
-                                "Authentication expired or invalid"
+                        if is_write and 300 <= resp.status < 400:
+                            raise PlanetFitnessError(
+                                f"Refusing redirect HTTP {resp.status} on write {method} {path}"
                             )
 
-                        if resp.status == 403:
+                        if resp.status == 401:
+                            if require_auth and not reauth_attempted and not is_write:
+                                reauth_attempted = True
+                                needs_reauth = True
+                            else:
+                                async with self._auth_lock:
+                                    if self._auth_generation == auth_gen_before:
+                                        self._authenticated_until = None
+                                raise PlanetFitnessAuthError(
+                                    "Authentication expired or invalid"
+                                )
+                        elif resp.status == 403:
                             if allow_403:
                                 return None
                             raise PlanetFitnessPermissionError(
                                 f"Access forbidden for {path}"
                             )
-
-                        if resp.status == 404 and allow_404:
+                        elif resp.status == 404 and allow_404:
                             return None
-
-                        if resp.status == 429:
+                        elif resp.status == 429:
                             retry_after = _parse_retry_after(
                                 resp.headers.get("Retry-After")
                             )
                             if attempt < max_attempts - 1 and (
                                 retry_after is None or retry_after <= 15.0
                             ):
-                                wait = (
+                                retry_sleep = (
                                     retry_after
                                     if retry_after is not None
                                     else self._backoff_delay(attempt)
                                 )
-                                await asyncio.sleep(wait)
-                                continue
-                            raise PlanetFitnessRateLimitError(
-                                f"Rate limited on {path}", retry_after=retry_after
-                            )
-
-                        if resp.status >= 500:
+                            else:
+                                raise PlanetFitnessRateLimitError(
+                                    f"Rate limited on {path}", retry_after=retry_after
+                                )
+                        elif resp.status >= 500:
                             if attempt < max_attempts - 1:
-                                await asyncio.sleep(self._backoff_delay(attempt))
-                                continue
-                            raise PlanetFitnessTransientError(
-                                f"Provider returned HTTP {resp.status} on {path}"
-                            )
-
-                        if resp.status == 204:
+                                retry_sleep = self._backoff_delay(attempt)
+                            else:
+                                raise PlanetFitnessTransientError(
+                                    f"Provider returned HTTP {resp.status} on {path}"
+                                )
+                        elif resp.status == 204:
                             return None
-
-                        if resp.status >= 400:
+                        elif resp.status >= 400:
                             raise PlanetFitnessError(
                                 f"Request {method} {path} failed with HTTP {resp.status}"
                             )
+                        else:
+                            text = await resp.text()
+                            if not text.strip():
+                                return None
+                            try:
+                                return json.loads(text)
+                            except ValueError as err:
+                                raise PlanetFitnessUnexpectedResponseError(
+                                    f"Malformed JSON from {path}"
+                                ) from err
 
-                        text = await resp.text()
-                        if not text.strip():
-                            return None
-                        try:
-                            return json.loads(text)
-                        except ValueError as err:
-                            raise PlanetFitnessUnexpectedResponseError(
-                                f"Malformed JSON from {path}"
-                            ) from err
+                # Perform re-authentication & backoff OUTSIDE self._semaphore to prevent deadlock!
+                if needs_reauth:
+                    await self.async_login(failed_generation=auth_gen_before)
+                    continue
+                if retry_sleep is not None:
+                    await asyncio.sleep(retry_sleep)
+                    continue
 
             except (TimeoutError, aiohttp.ClientError) as err:
                 if attempt < max_attempts - 1:
@@ -893,11 +978,13 @@ class PlanetFitnessClient:
 
         task = asyncio.create_task(_run_fetch())
         self._inflight_availability[coalesce_key] = task
-        try:
-            return await asyncio.shield(task)
-        finally:
-            if self._inflight_availability.get(coalesce_key) is task:
+
+        def _cleanup_inflight(done_task: asyncio.Task[BenefitAvailability]) -> None:
+            if self._inflight_availability.get(coalesce_key) is done_task:
                 self._inflight_availability.pop(coalesce_key, None)
+
+        task.add_done_callback(_cleanup_inflight)
+        return await asyncio.shield(task)
 
     async def _fetch_benefit_availability_uncached(
         self,
@@ -957,16 +1044,17 @@ class PlanetFitnessClient:
                 if payload.get("benefitBookingOptionType")
                 else None
             )
-            if isinstance(booking_info, dict):
-                if isinstance(booking_info.get("usable"), bool):
-                    usable = booking_info["usable"]
-                chunk_pricing = _parse_pricing_info(
-                    booking_info, booking_option_type=raw_opt_type
-                )
-                if pricing is None:
-                    pricing = chunk_pricing
-                elif chunk_pricing != pricing:
-                    pricing_conflict = True
+            if isinstance(booking_info, dict) and isinstance(
+                booking_info.get("usable"), bool
+            ):
+                usable = booking_info["usable"]
+            chunk_pricing = _parse_pricing_info(
+                booking_info, booking_option_type=raw_opt_type
+            )
+            if pricing is None:
+                pricing = chunk_pricing
+            elif chunk_pricing != pricing:
+                pricing_conflict = True
             if payload.get("upcomingAppointmentDateTime"):
                 parsed_up = parse_magicline_datetime(
                     payload["upcomingAppointmentDateTime"], zone_id
@@ -1570,12 +1658,13 @@ class PlanetFitnessClient:
             )
             cs_parsed = parse_booking_status(cs_raw) if cs_raw else None
             st_parsed = parse_booking_status(st_raw) if st_raw else None
+            if cs_parsed and st_parsed and cs_parsed != st_parsed:
+                # Contradictory statuses (e.g. BOOKED vs CANCELED): mark incomplete, preserve raw IDs
+                skipped_records += 1
+                continue
             if cs_parsed == BookingStatus.CANCELED or st_parsed == BookingStatus.CANCELED:
                 raw_status = cs_raw if cs_parsed == BookingStatus.CANCELED else (st_raw or "CANCELED")
                 booking_status = BookingStatus.CANCELED
-            elif cs_parsed and st_parsed and cs_parsed != st_parsed:
-                raw_status = f"{cs_raw}/{st_raw}"
-                booking_status = BookingStatus.UNKNOWN
             elif cs_parsed:
                 raw_status = cs_raw or "UNKNOWN"
                 booking_status = cs_parsed

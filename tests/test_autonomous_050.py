@@ -205,7 +205,7 @@ async def test_phase1_incomplete_booking_record_never_confirms_cancellation(
             truncated=False,
         )
     )
-    entry = _member_entry(allow_writes=True)
+    entry = _member_entry(allow_writes=True, allow_contingent=True)
     entry.add_to_hass(hass)
     with (
         patch(
@@ -256,7 +256,7 @@ def test_phase2_contingent_required_even_when_monetary_cost_is_zero() -> None:
         {"usable": True, "money": {"amount": "0.00", "currency": "EUR"}},
         booking_option_type="USAGE_REQUIRES_CONTINGENT",
     )
-    assert p2.classification == CostClassification.FREE
+    assert p2.classification == CostClassification.CONTINGENT_REQUIRED
     assert p2.consumes_contingent is True
     with pytest.raises(ServiceValidationError, match="contingent"):
         _validate_acknowledged_price("0.00", "EUR", p2, acknowledged_contingent=False)
@@ -269,7 +269,7 @@ def test_phase2_contingent_required_even_when_monetary_cost_is_zero() -> None:
     p3 = _parse_pricing_info(
         {"usable": True, "requiresContingent": True, "money": {"amount": "0.00", "currency": "EUR"}}
     )
-    assert p3.classification == CostClassification.FREE
+    assert p3.classification == CostClassification.CONTINGENT_REQUIRED
     assert p3.consumes_contingent is True
     with pytest.raises(ServiceValidationError, match="contingent"):
         _validate_acknowledged_price("0.00", "EUR", p3, acknowledged_contingent=False)
@@ -321,7 +321,7 @@ async def test_phase3_prepare_operation_class_includes_cost_currency_and_duratio
     )
     client = build_mock_client(member_mode=True)
     client.async_get_courses = AsyncMock(return_value=[paid_class])
-    entry = _member_entry(allow_writes=True)
+    entry = _member_entry(allow_writes=True, allow_contingent=True)
     entry.add_to_hass(hass)
 
     with patch(
@@ -598,11 +598,12 @@ async def test_e2e_a_auto_book_full_flow_and_zero_ai_calls(hass: HomeAssistant) 
         start=s_valid.start,
         end=s_valid.end,
         benefit_id=DEMO_BENEFIT_MEN_ID,
+        resource_ids=s_valid.resource_ids,
     )
 
     client = build_mock_client(member_mode=True, slots=(), bookings=[])
     client.async_book_single_appointment = AsyncMock(return_value={"id": 9001})
-    entry = _member_entry(allow_writes=False, allow_auto=True)
+    entry = _member_entry(allow_writes=True, allow_auto=True)
     entry.add_to_hass(hass)
 
     hass.services.async_register("conversation", "process", forbidden_ai_call)
@@ -687,6 +688,7 @@ async def test_e2e_b_c_d_e_f_g_m_n_selection_replies_security_and_dedup(
         start=s2.start,
         end=s2.end,
         benefit_id=DEMO_BENEFIT_MEN_ID,
+        resource_ids=s2.resource_ids,
     )
 
     client = build_mock_client(member_mode=True, slots=(), bookings=[])
@@ -808,6 +810,7 @@ async def test_e2e_b_c_d_e_f_g_m_n_selection_replies_security_and_dedup(
             start=s_one.start,
             end=s_one.end,
             benefit_id=DEMO_BENEFIT_MEN_ID,
+            resource_ids=s_one.resource_ids,
         )
         client.async_book_single_appointment = AsyncMock(return_value={"id": 8003})
         client.async_get_benefit_availability = AsyncMock(
@@ -1017,10 +1020,17 @@ async def test_e2e_h_i_j_k_restart_recovery_unexpected_cost_contingent_and_unkno
         w.watch_id,
         WatchStatus.BOOKING_IN_PROGRESS,
         pending_booking={
+            "entry_id": "entry-restart-test",
+            "account_hash": "acc1",
+            "studio_id": DEMO_STUDIO_ID,
             "slot_key": s1.stable_key,
             "benefit_id": DEMO_BENEFIT_MEN_ID,
+            "resource_ids": list(s1.resource_ids),
+            "item_type": "APPOINTMENT",
+            "title": "PF Cuts Hombre",
             "start": s1.start.isoformat(),
             "end": s1.end.isoformat(),
+            "exclude_booking_ids": [],
         },
     )
     # Simulate restart by creating a fresh WatchManager reading from Store
@@ -1037,6 +1047,7 @@ async def test_e2e_h_i_j_k_restart_recovery_unexpected_cost_contingent_and_unkno
         start=s1.start,
         end=s1.end,
         benefit_id=DEMO_BENEFIT_MEN_ID,
+        resource_ids=s1.resource_ids,
     )
     auto_cb = AsyncMock()
     evs = await wm2.async_evaluate(

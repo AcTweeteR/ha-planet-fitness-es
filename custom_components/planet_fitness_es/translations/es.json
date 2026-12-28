@@ -83,9 +83,9 @@
           "club_scan_interval": "Intervalo de club y aforo",
           "courses_scan_interval": "Intervalo de clases",
           "bookings_scan_interval": "Intervalo de Mis reservas",
-          "allow_booking_writes": "Permitir reservas y cancelaciones con confirmación inmediata",
-          "allow_auto_booking": "Permitir búsquedas con reserva automática anticipada",
-          "allow_contingent_booking": "Permitir consumo de bonos o prestaciones bajo autorización expresa",
+          "allow_booking_writes": "Permitir reservas y cancelaciones (permiso maestro de escritura)",
+          "allow_auto_booking": "Permitir búsquedas con reserva automática anticipada (requiere permiso maestro)",
+          "allow_contingent_booking": "Permitir consumo de bonos o prestaciones bajo autorización expresa (requiere permiso maestro)",
           "enable_attendance": "Activar historial de asistencia (datos sensibles)"
         }
       }

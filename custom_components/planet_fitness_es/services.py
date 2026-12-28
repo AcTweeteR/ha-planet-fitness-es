@@ -6,10 +6,8 @@ import asyncio
 import inspect
 import logging
 from collections.abc import Sequence
-from dataclasses import dataclass
-from datetime import date, datetime, timedelta
-from decimal import Decimal
-from typing import Any, Literal
+from datetime import UTC, date, datetime, timedelta
+from typing import Any
 
 import voluptuous as vol
 from homeassistant.core import (
@@ -38,6 +36,7 @@ from .const import (
     MIN_HORIZON_DAYS,
     RECONCILE_READ_DELAY_SECONDS,
     RECONCILE_READ_RETRIES,
+    SERVICE_ACKNOWLEDGE_NOTIFICATION,
     SERVICE_AUTHORIZE_AUTO_BOOKING,
     SERVICE_BOOK_APPOINTMENT,
     SERVICE_BOOK_CLASS,
@@ -54,6 +53,7 @@ from .const import (
     SERVICE_GET_WATCH_MATCHES,
     SERVICE_HANDLE_REPLY,
     SERVICE_LIST_BOOKINGS,
+    SERVICE_LIST_NOTIFICATIONS,
     SERVICE_LIST_WATCHES,
     SERVICE_PAUSE_WATCH,
     SERVICE_PREPARE_OPERATION,
@@ -77,9 +77,7 @@ from .models import (
     BookingsFetchResult,
     BookingStatus,
     CancellationPolicyStatus,
-    CostClassification,
-    MemberBooking,
-    PricingInfo,
+    NotificationStatus,
     SelectionPreference,
     SlotFilter,
     WatchMode,
@@ -93,6 +91,11 @@ from .models import (
     parse_magicline_datetime,
     parse_zone,
 )
+from .reconciliation import BookingMatchResult
+from .reconciliation import extract_provider_booking_id as _extract_provider_booking_id
+from .reconciliation import find_matching_booking as _find_matching_booking
+from .reconciliation import outcome_from_booking as _outcome_from_booking
+from .reconciliation import validate_acknowledged_price as _validate_acknowledged_price
 from .reply_parser import parse_user_reply
 from .trend import (
     compare_to_historic,
@@ -102,6 +105,8 @@ from .trend import (
 )
 from .watches import (
     AutonomousWatch,
+    PreWriteValidationError,
+    SelectionContext,
     SlotUnavailableBeforeBookingError,
     _format_date_es,
     _format_price_spanish,
@@ -315,10 +320,28 @@ SELECT_WATCH_SLOT_SCHEMA = vol.Schema(
         vol.Required("watch_id"): cv.string,
         vol.Required("requester_id"): cv.string,
         vol.Required("chat_id"): cv.string,
+        vol.Optional("context_id"): cv.string,
         vol.Optional("option_index"): vol.All(vol.Coerce(int), vol.Range(min=1, max=10)),
         vol.Optional("time_hhmm"): cv.string,
-        vol.Optional("confirm", default=True): cv.boolean,
+        vol.Optional("confirm", default=False): cv.boolean,
         vol.Optional("acknowledged_contingent", default=False): cv.boolean,
+    }
+)
+
+LIST_NOTIFICATIONS_SCHEMA = vol.Schema(
+    {
+        vol.Optional("entry_id"): cv.string,
+        vol.Optional("status"): vol.In([s.value for s in NotificationStatus]),
+    }
+)
+
+ACKNOWLEDGE_NOTIFICATION_SCHEMA = vol.Schema(
+    {
+        vol.Optional("entry_id"): cv.string,
+        vol.Required("notification_id"): cv.string,
+        vol.Required("status"): vol.In([s.value for s in NotificationStatus]),
+        vol.Optional("bridge_message_id"): cv.string,
+        vol.Optional("error"): cv.string,
     }
 )
 
@@ -359,15 +382,6 @@ HANDLE_REPLY_SCHEMA = vol.Schema(
         vol.Optional("acknowledged_contingent", default=False): cv.boolean,
     }
 )
-
-
-@dataclass(frozen=True)
-class BookingMatchResult:
-    """Strict result of matching a reservation in Mis reservas."""
-
-    status: Literal["matched", "none", "ambiguous", "contradictory"]
-    booking: MemberBooking | None = None
-    matches: tuple[MemberBooking, ...] = ()
 
 
 def release_write_lock(entry_id: str) -> None:
@@ -421,288 +435,6 @@ def _write_lock(entry_id: str) -> asyncio.Lock:
         lock = asyncio.Lock()
         _WRITE_LOCKS[entry_id] = lock
     return lock
-
-
-def _validate_acknowledged_price(
-    raw_cost: object,
-    raw_currency: object,
-    pricing: PricingInfo,
-    *,
-    acknowledged_contingent: bool = False,
-) -> tuple[Decimal, str | None]:
-    """Validate user-acknowledged price, currency, and contingent strictly (exact Decimal).
-
-    Monetary cost and contingent/voucher consumption are enforced independently:
-    whenever ``pricing.consumes_contingent`` is True, explicit ``acknowledged_contingent=True``
-    is ALWAYS required even when monetary amount is 0.00.
-    """
-    ack_cost = parse_decimal_amount(raw_cost)
-    if ack_cost is None:
-        raise ServiceValidationError(
-            "acknowledged_cost must be a finite non-negative monetary amount"
-        )
-    ack_currency = parse_currency(raw_currency) if raw_currency is not None else None
-    if raw_currency is not None and ack_currency is None:
-        raise ServiceValidationError(
-            "acknowledged_currency must be a valid supported 3-letter ISO currency code"
-        )
-
-    if pricing.classification == CostClassification.NOT_AVAILABLE:
-        raise ServiceValidationError(
-            "Provider marks this service as not included or unavailable for booking"
-        )
-
-    # ALWAYS enforce contingent acknowledgment regardless of monetary classification
-    if pricing.consumes_contingent and not acknowledged_contingent:
-        raise ServiceValidationError(
-            "Service consumes a limited contingent/voucher; set acknowledged_contingent=true to confirm"
-        )
-
-    if pricing.classification == CostClassification.CONTINGENT_REQUIRED:
-        expected = pricing.amount if pricing.amount is not None else Decimal("0.00")
-        if ack_cost != expected:
-            raise ServiceValidationError(
-                f"acknowledged_cost mismatch for contingent-based booking (expected {format_decimal_amount(expected)})"
-            )
-        if pricing.currency is not None and ack_currency != pricing.currency:
-            raise ServiceValidationError(
-                f"acknowledged_currency mismatch: expected '{pricing.currency}'"
-            )
-        return expected, pricing.currency or ack_currency
-
-    if not pricing.is_bookable_cost_known or pricing.amount is None:
-        raise ServiceValidationError(
-            "Provider price is unknown or incomplete; automatic booking is blocked for safety"
-        )
-
-    # Exact Decimal comparison (no lossy rounding!)
-    if pricing.amount != ack_cost:
-        cur_label = f" {pricing.currency}" if pricing.currency else ""
-        raise ServiceValidationError(
-            f"acknowledged_cost mismatch: expected {format_decimal_amount(pricing.amount)}{cur_label}"
-        )
-
-    # Require explicit acknowledgment when provider specifies a currency (never default EUR for paid items)
-    if pricing.currency is not None and ack_currency != pricing.currency:
-        raise ServiceValidationError(
-            f"acknowledged_currency mismatch: expected '{pricing.currency}'"
-        )
-
-    return ack_cost, pricing.currency
-
-
-def _extract_provider_booking_id(result: Any) -> str | None:
-    if not isinstance(result, dict):
-        return None
-    for key in ("uuid", "bookingId", "calendarItemId", "id"):
-        val = result.get(key)
-        if val is not None and str(val).strip():
-            return str(val).strip()
-    return None
-
-
-def _ids_comparable_and_contradictory(
-    expected_id: str, booking: MemberBooking
-) -> bool:
-    """Detect contradictory comparable IDs (numeric vs numeric, or UUID/string vs booking_id)."""
-    exp = expected_id.strip()
-    if not exp:
-        return False
-    exp_is_num = exp.isdigit()
-    if exp_is_num:
-        if booking.numeric_id is not None:
-            return str(booking.numeric_id) != exp
-        if booking.booking_id.isdigit():
-            return booking.booking_id != exp
-        # Expected numeric ID vs non-numeric UUID on booking: not directly comparable
-        return False
-    # Non-numeric expected ID (e.g. UUID) vs non-numeric booking_id
-    if not booking.booking_id.isdigit():
-        return booking.booking_id != exp
-    return False
-
-
-def _item_types_compatible(booking_type: str, expected_type: str) -> bool:
-    norm_b = normalize_text(booking_type)
-    norm_e = normalize_text(expected_type)
-    if not norm_b or not norm_e:
-        return True
-    if norm_b == norm_e:
-        return True
-    course_aliases = {"course", "course_appointment", "class", "group_course"}
-    appt_aliases = {
-        "appointment",
-        "single_appointment",
-        "benefit",
-        "single_appointment_benefit",
-    }
-    if norm_e in course_aliases:
-        return norm_b in course_aliases
-    if norm_e in appt_aliases:
-        return norm_b in appt_aliases
-    return False
-
-
-def _find_matching_booking(
-    bookings: Sequence[MemberBooking],
-    *,
-    booking_id: str | None = None,
-    studio_id: int | None = None,
-    benefit_id: int | None = None,
-    course_id: int | None = None,
-    item_type: str | None = None,
-    title: str | None = None,
-    start: datetime | None = None,
-    end: datetime | None = None,
-    resource_ids: Sequence[int] | None = None,
-    include_canceled: bool = False,
-    exclude_booking_ids: set[str] | None = None,
-) -> BookingMatchResult:
-    """Identify a booking unambiguously; never ignore contradictory IDs or confirm blindly."""
-    excluded = exclude_booking_ids or set()
-    active = [
-        b
-        for b in bookings
-        if b.booking_id not in excluded
-        and (include_canceled or b.booking_status != BookingStatus.CANCELED)
-    ]
-
-    # 1. Exact provider booking_id lookup
-    clean_bid = booking_id.strip() if isinstance(booking_id, str) and booking_id.strip() else None
-    if clean_bid:
-        id_matches = [
-            b
-            for b in active
-            if b.booking_id == clean_bid
-            or (b.numeric_id is not None and str(b.numeric_id) == clean_bid)
-        ]
-        if len(id_matches) == 1:
-            matched = id_matches[0]
-            # Verify non-contradiction across all available identifying fields
-            norm_t = normalize_text(title)
-            matched_t = normalize_text(matched.title)
-            if (
-                (start is not None and matched.start != start)
-                or (end is not None and matched.end != end)
-                or (
-                    studio_id is not None
-                    and matched.studio_id is not None
-                    and matched.studio_id != studio_id
-                )
-                or (
-                    benefit_id is not None
-                    and matched.benefit_id is not None
-                    and matched.benefit_id != benefit_id
-                )
-                or (
-                    course_id is not None
-                    and matched.course_id is not None
-                    and matched.course_id != course_id
-                )
-                or (
-                    item_type is not None
-                    and not _item_types_compatible(matched.item_type, item_type)
-                )
-                or (norm_t and matched_t and norm_t != matched_t)
-            ):
-                return BookingMatchResult(status="contradictory", matches=(matched,))
-            return BookingMatchResult(
-                status="matched", booking=matched, matches=(matched,)
-            )
-        if len(id_matches) > 1:
-            return BookingMatchResult(status="ambiguous", matches=tuple(id_matches))
-
-    # 2. Multi-field candidate search
-    norm_title = normalize_text(title)
-    expected_resources = set(resource_ids or ())
-    candidates: list[MemberBooking] = []
-    evidence_strong: list[MemberBooking] = []
-
-    for booking in active:
-        if start is not None and booking.start != start:
-            continue
-        if end is not None and booking.end != end:
-            continue
-        if (
-            studio_id is not None
-            and booking.studio_id is not None
-            and booking.studio_id != studio_id
-        ):
-            continue
-        if (
-            benefit_id is not None
-            and booking.benefit_id is not None
-            and booking.benefit_id != benefit_id
-        ):
-            continue
-        if (
-            course_id is not None
-            and booking.course_id is not None
-            and booking.course_id != course_id
-        ):
-            continue
-        if item_type and not _item_types_compatible(booking.item_type, item_type):
-            continue
-        if (
-            expected_resources
-            and booking.resource_ids
-            and not (expected_resources & set(booking.resource_ids))
-        ):
-            continue
-
-        has_id_match = (
-            (course_id is not None and booking.course_id == course_id)
-            or (benefit_id is not None and booking.benefit_id == benefit_id)
-        )
-        booking_title = normalize_text(booking.title)
-        title_matches = bool(norm_title and booking_title and booking_title == norm_title)
-
-        if not has_id_match and norm_title and booking_title and not title_matches:
-            continue
-
-        candidates.append(booking)
-        if has_id_match or title_matches:
-            evidence_strong.append(booking)
-
-    # 3. CRITICAL P0 GUARD: If provider gave an explicit booking_id that did NOT match,
-    # NEVER silently confirm a candidate with a contradictory comparable ID!
-    if clean_bid:
-        if any(_ids_comparable_and_contradictory(clean_bid, b) for b in candidates):
-            return BookingMatchResult(
-                status="contradictory", matches=tuple(candidates)
-            )
-        if candidates:
-            # Provider returned an explicit ID that did not match any booking's ID:
-            # never confirm blindly via secondary fields -> indeterminate!
-            return BookingMatchResult(status="ambiguous", matches=tuple(candidates))
-        return BookingMatchResult(status="none")
-
-    if len(evidence_strong) == 1 and len(candidates) == 1:
-        return BookingMatchResult(
-            status="matched",
-            booking=evidence_strong[0],
-            matches=(evidence_strong[0],),
-        )
-    if candidates:
-        return BookingMatchResult(status="ambiguous", matches=tuple(candidates))
-    return BookingMatchResult(status="none")
-
-
-def _outcome_from_booking(
-    booking: MemberBooking, *, already_exists: bool = False
-) -> tuple[BookingOutcome, bool]:
-    """Map explicit provider booking status to outcome and confirmed flag."""
-    if booking.booking_status == BookingStatus.WAITING_LIST:
-        return BookingOutcome.WAITING_LIST, False
-    if booking.booking_status == BookingStatus.PENDING:
-        return BookingOutcome.PENDING, False
-    if booking.booking_status == BookingStatus.CANCELED:
-        return BookingOutcome.REJECTED, False
-    if booking.booking_status == BookingStatus.UNKNOWN:
-        return BookingOutcome.UNKNOWN_RESULT, False
-    if already_exists:
-        return BookingOutcome.ALREADY_EXISTS, True
-    return BookingOutcome.CONFIRMED, True
 
 
 async def _fetch_bookings_detailed(
@@ -762,6 +494,7 @@ async def _reconcile_after_write(
             end=end,
             resource_ids=resource_ids,
             exclude_booking_ids=exclude_booking_ids,
+            complete=fetch.complete,
         )
         last_match = match
         if match.status != "none":
@@ -1285,15 +1018,14 @@ async def async_register_services(hass: HomeAssistant) -> None:
         data: dict[str, Any],
         *,
         from_auto_book: bool = False,
+        expected_resource_ids: Sequence[int] | None = None,
     ) -> dict[str, Any]:
         runtime = entry.runtime_data
-        if from_auto_book:
-            if not runtime.is_member_mode or not runtime.allow_auto_booking:
-                raise ServiceValidationError(
-                    "Autonomous booking is disabled; enable 'Permitir búsquedas con reserva automática' in options"
-                )
-        else:
-            _require_writes_enabled(runtime)
+        _require_writes_enabled(runtime)
+        if from_auto_book and not runtime.allow_auto_booking:
+            raise ServiceValidationError(
+                "Autonomous booking is disabled; enable 'Permitir búsquedas con reserva automática' in options"
+            )
         zone_id = _runtime_zone(runtime)
 
         if not data["confirm"] or not data["acknowledged_terms"]:
@@ -1311,7 +1043,7 @@ async def async_register_services(hass: HomeAssistant) -> None:
         if not req_start or not req_end or req_end <= req_start:
             raise ServiceValidationError("Invalid start_datetime or end_datetime")
 
-        # 1. Re-validate live availability, service name, and strict Decimal pricing
+        # 1. Re-validate live availability (bypassing in-flight coalesce), service name & strict Decimal pricing
         try:
             avail = await runtime.client.async_get_benefit_availability(
                 runtime.studio_id,
@@ -1319,6 +1051,7 @@ async def async_register_services(hass: HomeAssistant) -> None:
                 horizon_days=7,
                 studio_detail=runtime.club.data.detail if runtime.club.data else None,
                 start_day=req_start.date(),
+                bypass_coalesce=True,
             )
         except PlanetFitnessError as err:
             raise HomeAssistantError(
@@ -1336,19 +1069,28 @@ async def async_register_services(hass: HomeAssistant) -> None:
             avail.pricing,
             acknowledged_contingent=bool(data.get("acknowledged_contingent", False)),
         )
+        if avail.pricing.consumes_contingent and not runtime.allow_contingent_booking:
+            raise ServiceValidationError(
+                "Contingent/voucher bookings are disabled in integration options"
+            )
 
-        slot = next(
-            (
-                s
-                for s in avail.slots
-                if s.start == req_start and s.end == req_end and s.bookable
-            ),
-            None,
-        )
+        matching_slots = [
+            s
+            for s in avail.slots
+            if s.start == req_start and s.end == req_end and s.bookable
+        ]
+        if expected_resource_ids is not None:
+            exp_sorted = sorted(int(r) for r in expected_resource_ids)
+            slot = next(
+                (s for s in matching_slots if sorted(s.resource_ids) == exp_sorted),
+                None,
+            )
+        else:
+            slot = matching_slots[0] if matching_slots else None
         if slot is None:
             if from_auto_book:
                 raise SlotUnavailableBeforeBookingError(
-                    "Requested slot is no longer available or not bookable"
+                    "Requested slot is no longer available or resource changed"
                 )
             raise ServiceValidationError(
                 "Requested slot is no longer available or not bookable"
@@ -1423,10 +1165,20 @@ async def async_register_services(hass: HomeAssistant) -> None:
         except PlanetFitnessError as err:
             write_err = err
 
+        try:
+            provider_booking_id = _extract_provider_booking_id(provider_result)
+        except ValueError:
+            return {
+                "outcome": BookingOutcome.UNKNOWN_RESULT.value,
+                "confirmed": False,
+                "already_booked": False,
+                "reason": "malformed_provider_booking_id",
+            }
+
         post_match, comm_err, list_complete = await _reconcile_after_write(
             runtime,
             zone_id=zone_id,
-            booking_id=_extract_provider_booking_id(provider_result),
+            booking_id=provider_booking_id,
             studio_id=slot.studio_id,
             benefit_id=benefit_id,
             course_id=None,
@@ -1586,6 +1338,10 @@ async def async_register_services(hass: HomeAssistant) -> None:
             target.pricing,
             acknowledged_contingent=bool(data.get("acknowledged_contingent", False)),
         )
+        if target.pricing.consumes_contingent and not runtime.allow_contingent_booking:
+            raise ServiceValidationError(
+                "Contingent/voucher bookings are disabled in integration options"
+            )
 
         # 2. Prevent duplicate class booking & capture pre-existing IDs (check completeness!)
         try:
@@ -1656,10 +1412,21 @@ async def async_register_services(hass: HomeAssistant) -> None:
         except PlanetFitnessError as err:
             write_err = err
 
+        try:
+            provider_booking_id = _extract_provider_booking_id(provider_result)
+        except ValueError:
+            return {
+                "outcome": BookingOutcome.UNKNOWN_RESULT.value,
+                "confirmed": False,
+                "already_booked": False,
+                "waiting_list": False,
+                "reason": "malformed_provider_booking_id",
+            }
+
         post_match, comm_err, list_complete = await _reconcile_after_write(
             runtime,
             zone_id=zone_id,
-            booking_id=_extract_provider_booking_id(provider_result),
+            booking_id=provider_booking_id,
             studio_id=target.studio_id,
             benefit_id=target.benefit_id,
             course_id=target.course_id,
@@ -1985,9 +1752,13 @@ async def async_register_services(hass: HomeAssistant) -> None:
                 )
             except PlanetFitnessError as err:
                 raise HomeAssistantError(f"Error verifying slot: {err}") from err
-            if not avail.pricing.is_bookable_cost_known:
+            if not avail.pricing.is_bookable_cost_known or avail.pricing.amount is None:
                 raise ServiceValidationError(
                     "Cannot prepare booking: provider price is unknown or service unavailable"
+                )
+            if avail.pricing.consumes_contingent and not runtime.allow_contingent_booking:
+                raise ServiceValidationError(
+                    "Cannot prepare booking: contingent/voucher bookings are disabled in integration options"
                 )
             slot = next(
                 (
@@ -2051,9 +1822,13 @@ async def async_register_services(hass: HomeAssistant) -> None:
             )
             if target is None or target.canceled:
                 raise ServiceValidationError("Class not found or schedule changed")
-            if not target.pricing.is_bookable_cost_known and target.pricing.classification != CostClassification.CONTINGENT_REQUIRED:
+            if not target.pricing.is_bookable_cost_known or target.pricing.amount is None:
                 raise ServiceValidationError(
                     "Cannot prepare class booking: provider price is unknown"
+                )
+            if target.pricing.consumes_contingent and not runtime.allow_contingent_booking:
+                raise ServiceValidationError(
+                    "Cannot prepare class booking: contingent/voucher bookings are disabled in integration options"
                 )
             want_wl = bool(call.data.get("waiting_list", False))
             duration_min = max(1, int((target.end - target.start).total_seconds() // 60))
@@ -2175,7 +1950,7 @@ async def async_register_services(hass: HomeAssistant) -> None:
         avail: BenefitAvailability,
         slot: AppointmentSlot,
     ) -> dict[str, Any]:
-        """Lock-protected executor re-verifying pre-auth & options right before writing."""
+        """Lock-protected executor re-verifying pre-auth & master options right before writing."""
         async with _write_lock(entry.entry_id):
             rt = entry.runtime_data
             fresh_watch = await rt.watches.async_get(watch.watch_id)
@@ -2184,40 +1959,49 @@ async def async_register_services(hass: HomeAssistant) -> None:
                 or fresh_watch.pre_authorization is None
                 or not fresh_watch.pre_authorization.is_active
             ):
-                raise ServiceValidationError(
+                raise SlotUnavailableBeforeBookingError(
                     "Pre-authorization was revoked or consumed before execution"
                 )
             ok_now, err_now = fresh_watch.pre_authorization.check_valid(
-                now_utc=datetime.now(parse_zone("UTC")),
+                now_utc=datetime.now(UTC),
                 entry_id=entry.entry_id,
                 account_hash=entry.data.get("account_hash"),
                 studio_id=rt.studio_id,
                 benefit_id=avail.benefit_id,
                 pricing=avail.pricing,
+                allow_entry_booking_writes=rt.allow_booking_writes,
                 allow_entry_auto_booking=rt.allow_auto_booking,
                 allow_entry_contingent=rt.allow_contingent_booking,
+                requester_id=fresh_watch.requester_id,
+                chat_id=fresh_watch.chat_id,
+                slot=slot,
             )
             if not ok_now:
-                raise ServiceValidationError(f"Auto-booking blocked: {err_now}")
-            return await _do_book_appointment(
-                entry,
-                {
-                    "club_name": rt.studio_name,
-                    "benefit_id": avail.benefit_id,
-                    "service_name": avail.benefit_name,
-                    "start_datetime": slot.raw_start,
-                    "end_datetime": slot.raw_end,
-                    "acknowledged_cost": format_decimal_amount(avail.pricing.amount)
-                    or "0.00",
-                    "acknowledged_currency": avail.pricing.currency,
-                    "acknowledged_contingent": bool(
-                        fresh_watch.pre_authorization.allow_contingent
-                    ),
-                    "acknowledged_terms": True,
-                    "confirm": True,
-                },
-                from_auto_book=True,
-            )
+                raise PreWriteValidationError(f"Auto-booking blocked: {err_now}")
+            try:
+                return await _do_book_appointment(
+                    entry,
+                    {
+                        "club_name": rt.studio_name,
+                        "benefit_id": avail.benefit_id,
+                        "service_name": avail.benefit_name,
+                        "start_datetime": slot.raw_start,
+                        "end_datetime": slot.raw_end,
+                        "acknowledged_cost": format_decimal_amount(avail.pricing.amount)
+                        or "0.00",
+                        "acknowledged_currency": avail.pricing.currency,
+                        "acknowledged_contingent": bool(
+                            fresh_watch.pre_authorization.allow_contingent
+                        ),
+                        "acknowledged_terms": True,
+                        "confirm": True,
+                    },
+                    from_auto_book=True,
+                    expected_resource_ids=slot.resource_ids,
+                )
+            except ServiceValidationError as err:
+                # Validation failed strictly BEFORE any POST was dispatched
+                raise PreWriteValidationError(str(err)) from err
 
     def _bind_auto_book_callbacks() -> None:
         for entry in hass.config_entries.async_entries(DOMAIN):
@@ -2450,7 +2234,10 @@ async def async_register_services(hass: HomeAssistant) -> None:
 
     async def handle_cancel_watch(call: ServiceCall) -> ServiceResponse:
         entry = _resolve_entry(hass, call.data.get("entry_id"))
-        removed = await entry.runtime_data.watches.async_cancel(call.data["watch_id"])
+        try:
+            removed = await entry.runtime_data.watches.async_cancel(call.data["watch_id"])
+        except ValueError as err:
+            raise ServiceValidationError(str(err)) from err
         if not removed:
             raise ServiceValidationError(f"Unknown watch_id: {call.data['watch_id']}")
         entry.runtime_data.cuts.refresh_adaptive_interval()
@@ -2549,47 +2336,123 @@ async def async_register_services(hass: HomeAssistant) -> None:
         hist = await entry.runtime_data.watches.async_get_history()
         return {"count": len(hist), "history": hist}
 
+    async def handle_list_notifications(call: ServiceCall) -> ServiceResponse:
+        entry = _resolve_entry(hass, call.data.get("entry_id"))
+        st_raw = call.data.get("status")
+        st = NotificationStatus(st_raw) if st_raw else None
+        items = await entry.runtime_data.watches.async_list_notifications(status=st)
+        return {"count": len(items), "notifications": items}
+
+    async def handle_acknowledge_notification(call: ServiceCall) -> ServiceResponse:
+        entry = _resolve_entry(hass, call.data.get("entry_id"))
+        rec = await entry.runtime_data.watches.async_acknowledge_notification(
+            call.data["notification_id"],
+            status=NotificationStatus(call.data["status"]),
+            bridge_message_id=call.data.get("bridge_message_id"),
+            error=call.data.get("error"),
+        )
+        if rec is None:
+            raise ServiceValidationError(
+                f"Unknown notification_id: {call.data['notification_id']}"
+            )
+        entry.runtime_data.cuts.async_update_listeners()
+        return rec
+
     async def _execute_watch_selection(
         entry: PlanetFitnessConfigEntry,
         watch: AutonomousWatch,
         *,
         requester_id: str,
         chat_id: str,
+        selection_context: SelectionContext | None = None,
         option_index: int | None = None,
         time_hhmm: str | None = None,
+        alternative_time: str | None = None,
         acknowledged_contingent: bool = False,
     ) -> dict[str, Any]:
         runtime = entry.runtime_data
-        now_utc = datetime.now(parse_zone("UTC"))
-        if watch.requester_id and normalize_text(requester_id) != normalize_text(
-            watch.requester_id
-        ):
-            raise ServiceValidationError("requester_mismatch")
-        if watch.chat_id and normalize_text(chat_id) != normalize_text(watch.chat_id):
-            raise ServiceValidationError("chat_mismatch")
-        ctx = watch.selection_context
-        if ctx is None or not ctx.is_open(now_utc):
-            raise ServiceValidationError("selection_context_expired_or_missing")
+        target_ctx_id = (
+            selection_context.context_id
+            if selection_context is not None
+            else (watch.selection_context.context_id if watch.selection_context else None)
+        )
 
-        opt = None
-        if option_index is not None:
-            opt = ctx.option_by_index(option_index)
-        elif time_hhmm is not None:
-            opt = ctx.option_by_hhmm(time_hhmm)
-        if opt is None:
-            raise ServiceValidationError("selected_option_not_in_presented_list")
-
-        pricing_raw = opt.pricing or {}
-        if pricing_raw.get("consumes_contingent") and not acknowledged_contingent:
-            raise ServiceValidationError(
-                "Selected option consumes a limited contingent/voucher; explicit contingent acknowledgment required"
-            )
-        if pricing_raw.get("classification") in ("unknown", "not_available"):
-            raise ServiceValidationError(
-                "Selected option has unknown cost or is unavailable"
-            )
-
+        # Acquire write lock FIRST, then re-validate watch, state, and exact context (P0.5!)
         async with _write_lock(entry.entry_id):
+            now_utc = datetime.now(UTC)
+            fresh_watch = await runtime.watches.async_get(watch.watch_id, now_utc=now_utc)
+            if fresh_watch is None or fresh_watch.is_terminal:
+                raise ServiceValidationError("watch_no_longer_active")
+            if fresh_watch.pending_booking is not None or fresh_watch.status in (
+                WatchStatus.BOOKING_IN_PROGRESS,
+                WatchStatus.UNKNOWN_RESULT,
+            ):
+                raise ServiceValidationError("booking_already_in_progress_or_uncertain")
+            if fresh_watch.requester_id and requester_id.strip() != fresh_watch.requester_id.strip():
+                raise ServiceValidationError("requester_mismatch")
+            if fresh_watch.chat_id and chat_id.strip() != fresh_watch.chat_id.strip():
+                raise ServiceValidationError("chat_mismatch")
+
+            all_ctxs = [
+                c
+                for c in (fresh_watch.selection_context, *fresh_watch.selection_history)
+                if c is not None
+            ]
+            if target_ctx_id is not None:
+                ctx = next((c for c in all_ctxs if c.context_id == target_ctx_id), None)
+            else:
+                ctx = fresh_watch.selection_context
+            if ctx is None or not ctx.is_open(now_utc):
+                raise ServiceValidationError("selection_context_expired_or_missing")
+
+            opt = None
+            if option_index is not None:
+                opt = ctx.option_by_index(option_index)
+            elif time_hhmm is not None:
+                opt = ctx.option_by_hhmm(time_hhmm, alternative_time)
+            if opt is None:
+                raise ServiceValidationError("selected_option_not_in_presented_list")
+
+            pricing_raw = opt.pricing or {}
+            if pricing_raw.get("consumes_contingent"):
+                if not acknowledged_contingent:
+                    raise ServiceValidationError(
+                        "Selected option consumes a limited contingent/voucher; explicit contingent acknowledgment required"
+                    )
+                if not runtime.allow_contingent_booking:
+                    raise ServiceValidationError(
+                        "Contingent/voucher bookings are disabled in integration options"
+                    )
+            if pricing_raw.get("classification") in ("unknown", "not_available"):
+                raise ServiceValidationError(
+                    "Selected option has unknown cost or is unavailable"
+                )
+
+            pending_ev = {
+                "entry_id": entry.entry_id,
+                "account_hash": entry.data.get("account_hash"),
+                "studio_id": runtime.studio_id,
+                "benefit_id": opt.benefit_id,
+                "resource_ids": list(opt.resource_ids),
+                "item_type": "APPOINTMENT",
+                "title": opt.service_name,
+                "slot_key": opt.slot_key,
+                "service_name": opt.service_name,
+                "start": opt.start,
+                "end": opt.end,
+                "raw_start": opt.raw_start,
+                "raw_end": opt.raw_end,
+                "exclude_booking_ids": [],
+            }
+            # Persist BOOKING_IN_PROGRESS + evidence before any provider write (P0.4/D18)
+            await runtime.watches.async_set_status(
+                fresh_watch.watch_id,
+                WatchStatus.BOOKING_IN_PROGRESS,
+                reason="selection_booking_in_progress",
+                pending_booking=pending_ev,
+                now_utc=now_utc,
+            )
+
             try:
                 res = await _do_book_appointment(
                     entry,
@@ -2605,85 +2468,167 @@ async def async_register_services(hass: HomeAssistant) -> None:
                         "acknowledged_terms": True,
                         "confirm": True,
                     },
+                    expected_resource_ids=opt.resource_ids or None,
                 )
             except ServiceValidationError as err:
                 err_msg = str(err)
-                if "no longer available" in err_msg.lower():
-                    # Slot disappeared -> keep watch active, NEVER book an unauthorized alternative!
-                    await runtime.watches.async_mark_selection_declined(watch.watch_id)
+                # Pre-write validation failure -> no POST was sent, safe to clear pending_booking
+                if "no longer available" in err_msg.lower() or "resource changed" in err_msg.lower():
+                    await runtime.watches.async_set_status(
+                        fresh_watch.watch_id,
+                        WatchStatus.WAITING_FOR_AVAILABILITY,
+                        reason="selected_slot_unavailable",
+                        pending_booking=None,
+                    )
+                    await runtime.watches.async_mark_selection_declined(
+                        fresh_watch.watch_id, context_id=ctx.context_id
+                    )
                     runtime.cuts.async_update_listeners()
                     return {
                         "booked": False,
                         "outcome": "slot_unavailable",
-                        "watch_id": watch.watch_id,
+                        "watch_id": fresh_watch.watch_id,
                         "reply_message": (
-                            f"⚠️ La cita elegida ({opt.local_date_label} {opt.local_time_label}) "
-                            "acaba de desaparecer. No he reservado ninguna alternativa sin tu permiso; "
-                            "sigo buscando automáticamente."
+                            f"⚠️ El hueco de las {opt.local_time_label} ({opt.local_date_label}) "
+                            "acaba de desaparecer o cambió de recurso. No he reservado ninguna otra cita; "
+                            "sigo buscando."
                         ),
                     }
+                await runtime.watches.async_set_status(
+                    fresh_watch.watch_id,
+                    WatchStatus.AWAITING_SELECTION,
+                    reason="selection_validation_rejected",
+                    pending_booking=None,
+                )
                 raise
+            except Exception:
+                # Possible post-write error: KEEP pending_booking & halt further writes!
+                await runtime.watches.async_set_status(
+                    fresh_watch.watch_id,
+                    WatchStatus.UNKNOWN_RESULT,
+                    reason="selection_post_write_error",
+                    pending_booking=pending_ev,
+                )
+                runtime.cuts.async_update_listeners()
+                return {
+                    "booked": False,
+                    "outcome": BookingOutcome.UNKNOWN_RESULT.value,
+                    "watch_id": fresh_watch.watch_id,
+                    "reply_message": (
+                        "⚠️ No he podido confirmar si Planet Fitness ha registrado la reserva. "
+                        "He detenido los nuevos intentos para evitar duplicados y estoy comprobando Mis reservas."
+                    ),
+                }
 
-        if res.get("confirmed") and res.get("outcome") in ("confirmed", "already_exists"):
-            await runtime.watches.async_mark_selection_completed(
-                watch.watch_id,
-                booking_id=res.get("booking_id"),
-                booked_slot=opt.as_dict(),
-            )
-            runtime.cuts.refresh_adaptive_interval()
-            runtime.cuts.async_update_listeners()
-            return {
-                "booked": True,
-                "outcome": res.get("outcome"),
-                "booking_id": res.get("booking_id"),
-                "watch_id": watch.watch_id,
-                "selected_option": opt.as_dict(),
-                "reply_message": (
-                    f"✅ ¡Cita reservada!\n\n"
-                    f"✂️ {opt.service_name}\n"
-                    f"📍 {runtime.studio_name}\n"
-                    f"📅 {opt.local_date_label}\n"
-                    f"🕓 {opt.local_time_label}\n\n"
-                    "Confirmada en Planet Fitness. He finalizado la búsqueda."
-                ),
-            }
+            # Persist final outcome INSIDE _write_lock to prevent post-lock race overwriting BOOKED!
+            if res.get("confirmed") and res.get("outcome") in ("confirmed", "already_exists"):
+                await runtime.watches.async_mark_selection_completed(
+                    fresh_watch.watch_id,
+                    booking_id=res.get("booking_id"),
+                    booked_slot=opt.as_dict(),
+                )
+                runtime.cuts.refresh_adaptive_interval()
+                runtime.cuts.async_update_listeners()
+                return {
+                    "booked": True,
+                    "outcome": res.get("outcome"),
+                    "booking_id": res.get("booking_id"),
+                    "watch_id": fresh_watch.watch_id,
+                    "selected_option": opt.as_dict(),
+                    "reply_message": (
+                        f"✅ ¡Cita reservada!\n\n"
+                        f"✂️ {opt.service_name}\n"
+                        f"📍 {runtime.studio_name}\n"
+                        f"📅 {opt.local_date_label}\n"
+                        f"🕓 {opt.local_time_label}\n\n"
+                        "Confirmada en Planet Fitness. He finalizado la búsqueda."
+                    ),
+                }
 
-        if res.get("outcome") == BookingOutcome.UNKNOWN_RESULT.value:
+            if res.get("outcome") in (
+                BookingOutcome.PENDING.value,
+                BookingOutcome.WAITING_LIST.value,
+            ):
+                out_val = str(res["outcome"])
+                await runtime.watches.async_set_status(
+                    fresh_watch.watch_id,
+                    WatchStatus.ACTION_REQUIRED,
+                    reason=out_val,
+                    pending_booking=pending_ev,
+                )
+                runtime.cuts.async_update_listeners()
+                label_es = (
+                    "en lista de espera"
+                    if out_val == BookingOutcome.WAITING_LIST.value
+                    else "pendiente de confirmación"
+                )
+                return {
+                    "booked": False,
+                    "outcome": out_val,
+                    "watch_id": fresh_watch.watch_id,
+                    "reply_message": (
+                        f"⏳ La cita solicitada ha quedado {label_es} en Planet Fitness "
+                        "(no confirmada). He detenido nuevos intentos."
+                    ),
+                }
+
+            if res.get("outcome") == BookingOutcome.REJECTED.value:
+                await runtime.watches.async_set_status(
+                    fresh_watch.watch_id,
+                    WatchStatus.ACTION_REQUIRED,
+                    reason=str(res.get("reason") or "rejected"),
+                    pending_booking=None,
+                )
+                runtime.cuts.async_update_listeners()
+                return {
+                    "booked": False,
+                    "outcome": BookingOutcome.REJECTED.value,
+                    "watch_id": fresh_watch.watch_id,
+                    "reply_message": f"⚠️ No se pudo confirmar la reserva ({res.get('reason') or res.get('outcome')}).",
+                }
+
+            # UNKNOWN_RESULT or unrecognized -> KEEP pending_booking so re-replying cannot double-book!
             await runtime.watches.async_set_status(
-                watch.watch_id,
+                fresh_watch.watch_id,
                 WatchStatus.UNKNOWN_RESULT,
                 reason=str(res.get("reason") or "unknown_result"),
+                pending_booking=pending_ev,
             )
             runtime.cuts.async_update_listeners()
             return {
                 "booked": False,
                 "outcome": BookingOutcome.UNKNOWN_RESULT.value,
-                "watch_id": watch.watch_id,
+                "watch_id": fresh_watch.watch_id,
                 "reply_message": (
-                    "⚠️ Resultado indeterminado al intentar reservar la cita. "
-                    "He detenido la búsqueda por seguridad; comprueba Mis reservas."
+                    "⚠️ No he podido confirmar si Planet Fitness ha registrado la reserva. "
+                    "He detenido los nuevos intentos para evitar duplicados y estoy comprobando Mis reservas."
                 ),
             }
 
-        return {
-            "booked": False,
-            "outcome": res.get("outcome"),
-            "watch_id": watch.watch_id,
-            "reply_message": f"⚠️ No se pudo confirmar la reserva ({res.get('reason') or res.get('outcome')}).",
-        }
-
     async def handle_select_watch_slot(call: ServiceCall) -> ServiceResponse:
         entry = _resolve_entry(hass, call.data.get("entry_id"))
-        if not call.data.get("confirm", True):
+        if call.data.get("confirm") is not True:
             raise ServiceValidationError("confirm=true is required")
         watch = await entry.runtime_data.watches.async_get(call.data["watch_id"])
         if watch is None:
             raise ServiceValidationError(f"Unknown watch_id: {call.data['watch_id']}")
+        ctx = watch.selection_context
+        if call.data.get("context_id"):
+            cid = str(call.data["context_id"]).strip()
+            ctx = next(
+                (
+                    c
+                    for c in (watch.selection_context, *watch.selection_history)
+                    if c is not None and c.context_id == cid
+                ),
+                None,
+            )
         return await _execute_watch_selection(
             entry,
             watch,
             requester_id=call.data["requester_id"],
             chat_id=call.data["chat_id"],
+            selection_context=ctx,
             option_index=call.data.get("option_index"),
             time_hhmm=call.data.get("time_hhmm"),
             acknowledged_contingent=bool(
@@ -2696,7 +2641,13 @@ async def async_register_services(hass: HomeAssistant) -> None:
         entry = _resolve_entry(hass, call.data.get("entry_id"))
         runtime = entry.runtime_data
         message_id = call.data.get("message_id")
-        if runtime.watches.has_processed_message_id(message_id):
+
+        parsed = parse_user_reply(call.data["text"])
+        if parsed.intent == "unknown":
+            return {"handled": False, "action": "pass_to_assistant", "executed": False}
+
+        # Atomically claim message_id under lock BEFORE any awaitable lookup (P0.5 race guard!)
+        if not await runtime.watches.async_claim_message_id(message_id):
             return {
                 "handled": True,
                 "action": "duplicate_ignored",
@@ -2704,195 +2655,261 @@ async def async_register_services(hass: HomeAssistant) -> None:
                 "reply_message": None,
             }
 
-        parsed = parse_user_reply(call.data["text"])
-        if parsed.intent == "unknown":
-            return {"handled": False, "action": "pass_to_assistant", "executed": False}
+        persist_mid = False
+        try:
+            requester_id = str(call.data["requester_id"]).strip()
+            chat_id = str(call.data["chat_id"]).strip()
+            explicit_wid = call.data.get("watch_id")
+            quoted_mid = call.data.get("quoted_message_id")
+            offer_ref = parsed.reference
 
-        requester_id = str(call.data["requester_id"]).strip()
-        chat_id = str(call.data["chat_id"]).strip()
-        explicit_wid = call.data.get("watch_id")
-        quoted_mid = call.data.get("quoted_message_id")
-
-        if explicit_wid:
-            w = await runtime.watches.async_get(str(explicit_wid))
-            candidates = (
-                [w]
-                if w is not None
-                and not w.is_terminal
-                and w.chat_id
-                and normalize_text(w.chat_id) == normalize_text(chat_id)
-                else []
-            )
-        else:
+            # Always resolve open selection contexts strictly (respecting quote AND offer reference!)
             candidates = await runtime.watches.async_find_open_selections(
-                chat_id=chat_id, quoted_message_id=quoted_mid
+                chat_id=chat_id,
+                quoted_message_id=quoted_mid,
+                reference=offer_ref,
             )
-            if not candidates and parsed.intent in (
-                "cancel_search",
-                "pause_search",
-                "resume_search",
+            if explicit_wid:
+                wid_str = str(explicit_wid).strip()
+                if quoted_mid is not None or offer_ref is not None:
+                    # Explicit watch_id NEVER overrides an invalid/foreign quote or reference!
+                    candidates = [w for w in candidates if w.watch_id == wid_str]
+                elif not candidates and parsed.intent in (
+                    "cancel_search",
+                    "pause_search",
+                    "resume_search",
+                ):
+                    w = await runtime.watches.async_get(wid_str)
+                    if (
+                        w is not None
+                        and not w.is_terminal
+                        and w.chat_id
+                        and w.chat_id.strip() == chat_id
+                    ):
+                        candidates = [w]
+                else:
+                    candidates = [w for w in candidates if w.watch_id == wid_str]
+            elif (
+                not candidates
+                and quoted_mid is None
+                and offer_ref is None
+                and parsed.intent in ("cancel_search", "pause_search", "resume_search")
             ):
                 all_active = await runtime.watches.async_list(include_finished=False)
                 for item in all_active:
-                    if item.get("chat_id") and normalize_text(item["chat_id"]) == normalize_text(chat_id):
+                    if item.get("chat_id") and str(item["chat_id"]).strip() == chat_id:
                         w = await runtime.watches.async_get(item["watch_id"])
                         if w is not None:
                             candidates.append(w)
 
-        if not candidates:
-            return {"handled": False, "action": "no_active_context", "executed": False}
+            if not candidates:
+                return {"handled": False, "action": "no_active_context", "executed": False}
 
-        # Require an explicit matching requester_id (never let an ownerless watch be mutated by strangers!)
-        owned = [
-            w
-            for w in candidates
-            if w.requester_id
-            and normalize_text(w.requester_id) == normalize_text(requester_id)
-        ]
-        if not owned:
-            return {
-                "handled": True,
-                "action": "unauthorized_requester",
-                "executed": False,
-                "reply_message": None,
-            }
-
-        if len(owned) > 1:
-            labels = "\n".join(
-                f"- {w.label} ({_format_date_es(w.start_date)} {w.time_from}-{w.time_to})"
-                for w in owned[:5]
-            )
-            return {
-                "handled": True,
-                "action": "ambiguous_watch",
-                "executed": False,
-                "reply_message": (
-                    "Hay varias búsquedas activas pendientes de respuesta. "
-                    f"Indícame a cuál te refieres (o cita el mensaje correspondiente):\n{labels}"
-                ),
-            }
-
-        watch = owned[0]
-
-        if parsed.intent == "cancel_search":
-            await runtime.watches.async_mark_message_processed(message_id)
-            await runtime.watches.async_cancel(watch.watch_id)
-            runtime.cuts.refresh_adaptive_interval()
-            runtime.cuts.async_update_listeners()
-            return {
-                "handled": True,
-                "action": "watch_canceled",
-                "watch_id": watch.watch_id,
-                "executed": True,
-                "reply_message": (
-                    f"🛑 He cancelado la búsqueda «{watch.label}». "
-                    "No se ha modificado ninguna reserva real."
-                ),
-            }
-        if parsed.intent == "pause_search":
-            await runtime.watches.async_mark_message_processed(message_id)
-            await runtime.watches.async_pause(watch.watch_id)
-            runtime.cuts.refresh_adaptive_interval()
-            runtime.cuts.async_update_listeners()
-            return {
-                "handled": True,
-                "action": "watch_paused",
-                "watch_id": watch.watch_id,
-                "executed": True,
-                "reply_message": f"⏸️ He pausado la búsqueda «{watch.label}».",
-            }
-        if parsed.intent == "resume_search":
-            await runtime.watches.async_mark_message_processed(message_id)
-            try:
-                await runtime.watches.async_resume(watch.watch_id)
-            except ValueError as err:
+            # Require exact stripped matching requester_id (never let non-owners mutate!)
+            owned = [
+                w
+                for w in candidates
+                if w.requester_id and w.requester_id.strip() == requester_id
+            ]
+            if not owned:
                 return {
                     "handled": True,
-                    "action": "resume_rejected",
-                    "watch_id": watch.watch_id,
+                    "action": "unauthorized_requester",
                     "executed": False,
-                    "reply_message": f"⚠️ No se puede reanudar la búsqueda: {err}",
+                    "reply_message": None,
                 }
-            await runtime.cuts.async_trigger_watch_check_if_stale()
-            return {
-                "handled": True,
-                "action": "watch_resumed",
-                "watch_id": watch.watch_id,
-                "executed": True,
-                "reply_message": f"▶️ He reanudado la búsqueda «{watch.label}».",
-            }
-        if parsed.intent == "decline_continue":
-            await runtime.watches.async_mark_message_processed(message_id)
-            await runtime.watches.async_mark_selection_declined(watch.watch_id)
-            runtime.cuts.async_update_listeners()
-            return {
-                "handled": True,
-                "action": "selection_declined",
-                "watch_id": watch.watch_id,
-                "executed": True,
-                "reply_message": (
-                    f"👍 Descartadas las opciones actuales. Sigo vigilando «{watch.label}»."
-                ),
-            }
 
-        ctx = watch.selection_context
-        now_utc = datetime.now(parse_zone("UTC"))
-        if ctx is None or not ctx.is_open(now_utc):
-            return {"handled": False, "action": "no_selection_options", "executed": False}
-        await runtime.watches.async_mark_message_processed(message_id)
-
-        chosen_idx: int | None = None
-        chosen_hhmm: str | None = None
-        if parsed.intent == "confirm_single":
-            if len(ctx.options) == 1:
-                chosen_idx = ctx.options[0].index
-            else:
+            if len(owned) > 1:
+                labels = "\n".join(
+                    (
+                        f"- [{w.selection_context.reference}] {w.label} "
+                        f"({w.selection_context.options[0].local_date_label} "
+                        f"{w.selection_context.options[0].local_time_label})"
+                        if w.selection_context and w.selection_context.options
+                        else f"- {w.label} ({_format_date_es(w.start_date)} {w.time_from}-{w.time_to})"
+                    )
+                    for w in owned[:5]
+                )
                 return {
                     "handled": True,
-                    "action": "clarification_required",
-                    "watch_id": watch.watch_id,
+                    "action": "ambiguous_watch",
                     "executed": False,
                     "reply_message": (
-                        f"Hay {len(ctx.options)} citas disponibles. "
-                        "Indícame el número (1, 2...) o la hora exacta que prefieres."
+                        "Hay varias listas o búsquedas abiertas pendientes de respuesta. "
+                        "Cita el mensaje exacto o responde con la referencia (p. ej. «P1 1»):\n"
+                        f"{labels}"
                     ),
                 }
-        elif parsed.intent == "select_first":
-            chosen_idx = ctx.options[0].index
-        elif parsed.intent == "select_last":
-            chosen_idx = ctx.options[-1].index
-        elif parsed.intent == "select_index":
-            chosen_idx = parsed.index
-        elif parsed.intent == "select_time":
-            chosen_hhmm = parsed.time_hhmm
 
-        try:
-            sel_res = await _execute_watch_selection(
-                entry,
-                watch,
-                requester_id=requester_id,
-                chat_id=chat_id,
-                option_index=chosen_idx,
-                time_hhmm=chosen_hhmm,
-                acknowledged_contingent=bool(
-                    call.data.get("acknowledged_contingent", False)
-                ),
-            )
-        except ServiceValidationError as err:
+            watch = owned[0]
+            persist_mid = True
+
+            if parsed.intent == "cancel_search":
+                try:
+                    await runtime.watches.async_cancel(watch.watch_id)
+                except ValueError as err:
+                    return {
+                        "handled": True,
+                        "action": "cancel_rejected",
+                        "watch_id": watch.watch_id,
+                        "executed": False,
+                        "reply_message": f"⚠️ No se puede cancelar ahora: {err}",
+                    }
+                runtime.cuts.refresh_adaptive_interval()
+                runtime.cuts.async_update_listeners()
+                return {
+                    "handled": True,
+                    "action": "watch_canceled",
+                    "watch_id": watch.watch_id,
+                    "executed": True,
+                    "reply_message": (
+                        f"🛑 He cancelado la búsqueda «{watch.label}». "
+                        "No se ha modificado ninguna reserva real."
+                    ),
+                }
+            if parsed.intent == "pause_search":
+                try:
+                    await runtime.watches.async_pause(watch.watch_id)
+                except ValueError as err:
+                    return {
+                        "handled": True,
+                        "action": "pause_rejected",
+                        "watch_id": watch.watch_id,
+                        "executed": False,
+                        "reply_message": f"⚠️ No se puede pausar ahora: {err}",
+                    }
+                runtime.cuts.refresh_adaptive_interval()
+                runtime.cuts.async_update_listeners()
+                return {
+                    "handled": True,
+                    "action": "watch_paused",
+                    "watch_id": watch.watch_id,
+                    "executed": True,
+                    "reply_message": f"⏸️ He pausado la búsqueda «{watch.label}».",
+                }
+            if parsed.intent == "resume_search":
+                try:
+                    await runtime.watches.async_resume(watch.watch_id)
+                except ValueError as err:
+                    return {
+                        "handled": True,
+                        "action": "resume_rejected",
+                        "watch_id": watch.watch_id,
+                        "executed": False,
+                        "reply_message": f"⚠️ No se puede reanudar la búsqueda: {err}",
+                    }
+                await runtime.cuts.async_trigger_watch_check_if_stale()
+                return {
+                    "handled": True,
+                    "action": "watch_resumed",
+                    "watch_id": watch.watch_id,
+                    "executed": True,
+                    "reply_message": f"▶️ He reanudado la búsqueda «{watch.label}».",
+                }
+            if parsed.intent == "decline_continue":
+                ctx_id = watch.selection_context.context_id if watch.selection_context else None
+                await runtime.watches.async_mark_selection_declined(
+                    watch.watch_id, context_id=ctx_id
+                )
+                runtime.cuts.async_update_listeners()
+                return {
+                    "handled": True,
+                    "action": "selection_declined",
+                    "watch_id": watch.watch_id,
+                    "executed": True,
+                    "reply_message": (
+                        f"👍 Descartadas las opciones actuales. Sigo vigilando «{watch.label}»."
+                    ),
+                }
+
+            ctx = watch.selection_context
+            now_utc = datetime.now(UTC)
+            if ctx is None or not ctx.is_open(now_utc):
+                persist_mid = False
+                return {"handled": False, "action": "no_selection_options", "executed": False}
+
+            chosen_idx: int | None = None
+            chosen_hhmm: str | None = None
+            if parsed.intent == "confirm_single":
+                if len(ctx.options) == 1:
+                    chosen_idx = ctx.options[0].index
+                else:
+                    persist_mid = False
+                    return {
+                        "handled": True,
+                        "action": "clarification_required",
+                        "watch_id": watch.watch_id,
+                        "executed": False,
+                        "reply_message": (
+                            f"Hay {len(ctx.options)} citas disponibles. "
+                            "Indícame el número (1, 2...) o la hora exacta que prefieres."
+                        ),
+                    }
+            elif parsed.intent == "select_first":
+                chosen_idx = ctx.options[0].index
+            elif parsed.intent == "select_last":
+                chosen_idx = ctx.options[-1].index
+            elif parsed.intent == "select_index":
+                chosen_idx = parsed.index
+            elif parsed.intent == "select_time":
+                assert parsed.time_hhmm is not None
+                time_matches = ctx.options_matching_hhmm(
+                    parsed.time_hhmm, parsed.alternative_time
+                )
+                if len(time_matches) > 1:
+                    persist_mid = False
+                    opts_desc = "\n".join(
+                        f"- {o.index}. {o.local_date_label} · {o.local_time_label} ({o.service_name})"
+                        for o in time_matches
+                    )
+                    return {
+                        "handled": True,
+                        "action": "clarification_required",
+                        "watch_id": watch.watch_id,
+                        "executed": False,
+                        "reply_message": (
+                            f"Tengo {len(time_matches)} citas a las {parsed.time_hhmm}. "
+                            f"Indícame cuál prefieres por número:\n{opts_desc}"
+                        ),
+                    }
+                if len(time_matches) == 1:
+                    chosen_idx = time_matches[0].index
+                else:
+                    chosen_hhmm = parsed.time_hhmm
+
+            try:
+                sel_res = await _execute_watch_selection(
+                    entry,
+                    watch,
+                    requester_id=requester_id,
+                    chat_id=chat_id,
+                    selection_context=ctx,
+                    option_index=chosen_idx,
+                    time_hhmm=chosen_hhmm,
+                    alternative_time=parsed.alternative_time,
+                    acknowledged_contingent=bool(
+                        call.data.get("acknowledged_contingent", False)
+                    ),
+                )
+            except ServiceValidationError as err:
+                return {
+                    "handled": True,
+                    "action": "selection_rejected",
+                    "watch_id": watch.watch_id,
+                    "executed": False,
+                    "reason": str(err),
+                    "reply_message": f"⚠️ No se pudo ejecutar la selección: {err}",
+                }
             return {
                 "handled": True,
-                "action": "selection_rejected",
-                "watch_id": watch.watch_id,
-                "executed": False,
-                "reason": str(err),
-                "reply_message": f"⚠️ No se pudo ejecutar la selección: {err}",
+                "action": "slot_selected",
+                "executed": bool(sel_res.get("booked")),
+                **sel_res,
             }
-        return {
-            "handled": True,
-            "action": "slot_selected",
-            "executed": bool(sel_res.get("booked")),
-            **sel_res,
-        }
+        finally:
+            await runtime.watches.async_release_message_id(
+                message_id, persist=persist_mid
+            )
 
     _bind_auto_book_callbacks()
     if already_registered:
@@ -3059,6 +3076,20 @@ async def async_register_services(hass: HomeAssistant) -> None:
         schema=HANDLE_REPLY_SCHEMA,
         supports_response=SupportsResponse.ONLY,
     )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_LIST_NOTIFICATIONS,
+        handle_list_notifications,
+        schema=LIST_NOTIFICATIONS_SCHEMA,
+        supports_response=SupportsResponse.ONLY,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_ACKNOWLEDGE_NOTIFICATION,
+        handle_acknowledge_notification,
+        schema=ACKNOWLEDGE_NOTIFICATION_SCHEMA,
+        supports_response=SupportsResponse.ONLY,
+    )
 
 
 async def async_unregister_services(hass: HomeAssistant) -> None:
@@ -3087,6 +3118,8 @@ async def async_unregister_services(hass: HomeAssistant) -> None:
         SERVICE_REVOKE_AUTO_BOOKING,
         SERVICE_GET_WATCH_HISTORY,
         SERVICE_HANDLE_REPLY,
+        SERVICE_LIST_NOTIFICATIONS,
+        SERVICE_ACKNOWLEDGE_NOTIFICATION,
     ):
         if hass.services.has_service(DOMAIN, svc):
             hass.services.async_remove(DOMAIN, svc)
