@@ -93,7 +93,13 @@ def _ids_comparable_and_contradictory(expected_id: str, booking: MemberBooking) 
 
 
 _COURSE_TYPES = {"course", "course_appointment", "class", "group_course"}
-_APPOINTMENT_TYPES = {"appointment", "single_appointment", "benefit", "single_appointment_benefit"}
+_APPOINTMENT_TYPES = {
+    "single",
+    "appointment",
+    "single_appointment",
+    "benefit",
+    "single_appointment_benefit",
+}
 
 
 def _item_types_compatible(booking_type: str, expected_type: str) -> bool:

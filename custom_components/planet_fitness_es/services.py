@@ -1691,9 +1691,18 @@ async def async_register_services(hass: HomeAssistant) -> None:
 
         target = next((b for b in bookings if b.booking_id == booking_id), None)
         if target is None:
+            by_num = [
+                b
+                for b in bookings
+                if b.numeric_id is not None and str(b.numeric_id) == booking_id
+            ]
+            if len(by_num) == 1:
+                target = by_num[0]
+        if target is None:
             raise ServiceValidationError(
                 "Booking not found in this member's Mis reservas"
             )
+        booking_id = target.booking_id
         if target.booking_status in (BookingStatus.CANCELED, BookingStatus.UNKNOWN):
             raise ServiceValidationError(
                 f"Cannot cancel booking with status '{target.booking_status.value}'"
@@ -2047,6 +2056,14 @@ async def async_register_services(hass: HomeAssistant) -> None:
             except PlanetFitnessError as err:
                 raise HomeAssistantError(f"Error verifying booking: {err}") from err
             target_b = next((b for b in fetch.bookings if b.booking_id == bid_str), None)
+            if target_b is None:
+                by_num = [
+                    b
+                    for b in fetch.bookings
+                    if b.numeric_id is not None and str(b.numeric_id) == bid_str
+                ]
+                if len(by_num) == 1:
+                    target_b = by_num[0]
             if target_b is None or target_b.numeric_id is None:
                 raise ServiceValidationError("Booking not found or missing numeric_id")
             rule = await runtime.client.async_get_cancellation_rule(

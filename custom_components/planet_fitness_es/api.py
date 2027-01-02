@@ -389,20 +389,42 @@ def _consistent_id(*values: Any) -> int | None:
     return next(iter(ids), None)
 
 
+def _valid_id_token(token: str) -> bool:
+    return (
+        bool(token)
+        and token.isascii()
+        and token.replace("-", "").replace("_", "").isalnum()
+        and not token.startswith("-")
+    )
+
+
 def _booking_identifiers(item: dict[str, Any]) -> tuple[str, int | None]:
-    """Accept an opaque booking identifier and/or a consistent numeric alias."""
+    """Accept an opaque booking identifier (including <tenant>:<id>) and/or a consistent numeric alias."""
     numeric_id = _consistent_id(item.get("id"), item.get("calendarItemId"))
     opaque_id: str | None = None
     for key in ("uuid", "bookingId"):
         raw = item.get(key)
         if raw is None:
             continue
-        if isinstance(raw, int) or (isinstance(raw, str) and raw.isdecimal()):
+        if isinstance(raw, int) or (
+            isinstance(raw, str) and raw.isascii() and raw.isdecimal()
+        ):
             numeric_id = _consistent_id(numeric_id, raw)
+        elif isinstance(raw, str) and ":" in raw:
+            parts = raw.split(":")
+            if (
+                len(parts) != 2
+                or not _valid_id_token(parts[0])
+                or not _valid_id_token(parts[1])
+                or opaque_id not in (None, raw)
+            ):
+                raise ValueError("Invalid booking identifier")
+            if parts[1].isdecimal():
+                numeric_id = _consistent_id(numeric_id, parts[1])
+            opaque_id = raw
         elif (
             isinstance(raw, str)
-            and raw.isascii()
-            and raw.replace("-", "").replace("_", "").isalnum()
+            and _valid_id_token(raw)
             and opaque_id in (None, raw)
         ):
             opaque_id = raw
@@ -475,6 +497,7 @@ class PlanetFitnessClient:
                 dict[str, tuple[UtilizationHour, ...]],
             ],
         ] = {}
+        self._booking_detail_cache: dict[int, tuple[datetime, dict[str, Any]]] = {}
         self.request_count: int = 0
         self.last_bookings_truncated: bool = False
         self._inflight_availability: dict[
@@ -516,6 +539,7 @@ class PlanetFitnessClient:
         """Invalidate cached static metadata (e.g. after reauth/reconfigure)."""
         self._studio_detail_cache.clear()
         self._occupancy_static_cache.clear()
+        self._booking_detail_cache.clear()
 
     def _base_headers(self) -> dict[str, str]:
         headers = {
@@ -1752,6 +1776,16 @@ class PlanetFitnessClient:
             for id_key in ("id", "calendarItemId", "bookingId"):
                 with contextlib.suppress(ValueError):
                     raw_numeric_ids.add(_positive_id(item.get(id_key)))
+            raw_uuid_val = item.get("uuid")
+            if isinstance(raw_uuid_val, str) and ":" in raw_uuid_val:
+                uuid_parts = raw_uuid_val.split(":")
+                if (
+                    len(uuid_parts) == 2
+                    and uuid_parts[1].isascii()
+                    and uuid_parts[1].isdecimal()
+                ):
+                    with contextlib.suppress(ValueError):
+                        raw_numeric_ids.add(_positive_id(uuid_parts[1]))
 
             item_type = item.get("itemType")
             if item_type == "WORKOUT":
@@ -1760,20 +1794,31 @@ class PlanetFitnessClient:
             start = parse_magicline_datetime(item.get("startDateTime"), zone_id)
             end = parse_magicline_datetime(item.get("endDateTime"), zone_id)
             if (
-                not start or not end or start.astimezone(UTC) >= end.astimezone(UTC)
-                or not isinstance(item_type, str) or not item_type.strip()
+                not start
+                or not end
+                or start.astimezone(UTC) >= end.astimezone(UTC)
+                or not isinstance(item_type, str)
+                or not item_type.strip()
+                or (
+                    item.get("onWaitingList") is not None
+                    and not isinstance(item.get("onWaitingList"), bool)
+                )
                 or any(
-                    item.get(key) is not None and (
-                        not isinstance(item[key], str) or not item[key].strip()
+                    item.get(key) is not None
+                    and (not isinstance(item[key], str) or not item[key].strip())
+                    for key in (
+                        "status",
+                        "customerStatus",
+                        "participantStatus",
+                        "calendarItemStatus",
                     )
-                    for key in ("status", "customerStatus")
                 )
             ):
                 # Incomplete/malformed reservation record: never treat as vanished!
                 skipped_records += 1
                 continue
 
-            # Never coerce a missing status into BOOKED; detect conflicts between customerStatus and status
+            # Never coerce a missing status into BOOKED; detect conflicts across all status fields
             cs_raw = (
                 item["customerStatus"].strip()
                 if isinstance(item.get("customerStatus"), str)
@@ -1785,26 +1830,111 @@ class PlanetFitnessClient:
                 if isinstance(item.get("status"), str) and item["status"].strip()
                 else None
             )
+            ps_upper = (
+                item["participantStatus"].strip().upper()
+                if isinstance(item.get("participantStatus"), str)
+                and item["participantStatus"].strip()
+                else None
+            )
+            cis_upper = (
+                item["calendarItemStatus"].strip().upper()
+                if isinstance(item.get("calendarItemStatus"), str)
+                and item["calendarItemStatus"].strip()
+                else None
+            )
+            on_wl = item.get("onWaitingList")
             cs_parsed = parse_booking_status(cs_raw) if cs_raw else None
             st_parsed = parse_booking_status(st_raw) if st_raw else None
-            if cs_parsed and st_parsed and cs_parsed != st_parsed:
-                # Contradictory statuses (e.g. BOOKED vs CANCELED): mark incomplete, preserve raw IDs
+            if cs_raw and st_raw and cs_parsed != st_parsed:
+                # Contradictory statuses (e.g. BOOKED vs CANCELED/UNKNOWN): mark incomplete, preserve raw IDs
                 skipped_records += 1
                 continue
-            if cs_parsed == BookingStatus.CANCELED or st_parsed == BookingStatus.CANCELED:
-                raw_status = cs_raw if cs_parsed == BookingStatus.CANCELED else (st_raw or "CANCELED")
+
+            canceled_aux = ps_upper in (
+                "CANCELED",
+                "CANCELLED",
+                "DECLINED",
+                "REJECTED",
+                "NO_SHOW_CANCELED",
+            ) or cis_upper in ("CANCELED", "CANCELLED")
+            explicit_parsed = cs_parsed if cs_raw is not None else st_parsed
+            if explicit_parsed is not None:
+                if (
+                    (explicit_parsed == BookingStatus.BOOKED and on_wl is True)
+                    or (
+                        explicit_parsed == BookingStatus.WAITING_LIST
+                        and on_wl is False
+                    )
+                    or (
+                        explicit_parsed
+                        in (
+                            BookingStatus.BOOKED,
+                            BookingStatus.WAITING_LIST,
+                            BookingStatus.PENDING,
+                        )
+                        and canceled_aux
+                    )
+                    or (
+                        explicit_parsed == BookingStatus.CANCELED
+                        and (
+                            ps_upper in ("BOOKED", "CONFIRMED")
+                            or cis_upper in ("BOOKED", "CONFIRMED")
+                        )
+                    )
+                ):
+                    skipped_records += 1
+                    continue
+                if (
+                    cs_parsed == BookingStatus.CANCELED
+                    or st_parsed == BookingStatus.CANCELED
+                ):
+                    raw_status = (
+                        cs_raw
+                        if cs_parsed == BookingStatus.CANCELED
+                        else (st_raw or "CANCELED")
+                    )
+                    booking_status = BookingStatus.CANCELED
+                elif cs_raw is not None:
+                    raw_status = cs_raw
+                    booking_status = cs_parsed or BookingStatus.UNKNOWN
+                else:
+                    raw_status = st_raw or "UNKNOWN"
+                    booking_status = st_parsed or BookingStatus.UNKNOWN
+            elif canceled_aux:
+                if ps_upper in ("BOOKED", "CONFIRMED") or cis_upper in (
+                    "BOOKED",
+                    "CONFIRMED",
+                ):
+                    skipped_records += 1
+                    continue
+                raw_status = "CANCELED"
                 booking_status = BookingStatus.CANCELED
-            elif cs_parsed:
-                raw_status = cs_raw or "UNKNOWN"
-                booking_status = cs_parsed
-            elif st_parsed:
-                raw_status = st_raw or "UNKNOWN"
-                booking_status = st_parsed
+            elif on_wl is True:
+                if ps_upper in ("BOOKED", "CONFIRMED"):
+                    skipped_records += 1
+                    continue
+                raw_status = "WAITING_LIST"
+                booking_status = BookingStatus.WAITING_LIST
+            elif (
+                on_wl is False
+                and ps_upper in ("UNSET", "BOOKED", "CONFIRMED", "PLANNED")
+                and (
+                    cis_upper is None
+                    or cis_upper in ("PLANNED", "SCHEDULED", "BOOKED", "CONFIRMED")
+                )
+            ):
+                raw_status = "BOOKED"
+                booking_status = BookingStatus.BOOKED
+            elif on_wl is False and ps_upper in (
+                "PENDING",
+                "REQUESTED",
+                "RESERVED_PENDING",
+            ):
+                raw_status = "PENDING"
+                booking_status = BookingStatus.PENDING
             else:
                 raw_status = "UNKNOWN"
                 booking_status = BookingStatus.UNKNOWN
-            if not include_canceled and booking_status == BookingStatus.CANCELED:
-                continue
 
             studio = item.get("studio", {})
             benefit = item.get("benefit", {})
@@ -1819,6 +1949,68 @@ class PlanetFitnessClient:
                 resource_ids = _extract_resource_ids(item)
             except ValueError:
                 skipped_records += 1
+                continue
+
+            cancelable_val: bool | None = (
+                bool(item["cancelable"])
+                if isinstance(item.get("cancelable"), bool)
+                else None
+            )
+            if (
+                raw_benefit is None
+                and raw_course is None
+                and numeric_id is not None
+                and item_type.strip().upper() in ("SINGLE", "SINGLE_APPOINTMENT")
+            ):
+                detail = await self._async_get_calendar_item_detail(numeric_id)
+                if detail is not None:
+                    detail_studio = detail.get("studio", {})
+                    detail_benefit = detail.get("benefit", {})
+                    if not isinstance(detail_studio, dict) or not isinstance(
+                        detail_benefit, dict
+                    ):
+                        skipped_records += 1
+                        continue
+                    try:
+                        studio_id = _consistent_id(
+                            studio_id,
+                            detail.get("studioId"),
+                            detail_studio.get("id"),
+                        )
+                        raw_benefit = _consistent_id(
+                            raw_benefit,
+                            detail.get("benefitId"),
+                            detail_benefit.get("id"),
+                        )
+                    except ValueError:
+                        skipped_records += 1
+                        continue
+                    if cancelable_val is None and isinstance(
+                        detail.get("cancelable"), bool
+                    ):
+                        cancelable_val = bool(detail["cancelable"])
+                    raw_dcis = detail.get("calendarItemStatus")
+                    if raw_dcis is not None:
+                        if not isinstance(raw_dcis, str) or not raw_dcis.strip():
+                            skipped_records += 1
+                            continue
+                        dcis_upper = raw_dcis.strip().upper()
+                        if dcis_upper in ("CANCELED", "CANCELLED"):
+                            if explicit_parsed is not None and explicit_parsed != BookingStatus.CANCELED:
+                                skipped_records += 1
+                                continue
+                            raw_status = "CANCELED"
+                            booking_status = BookingStatus.CANCELED
+                        elif (
+                            explicit_parsed is None
+                            and booking_status == BookingStatus.BOOKED
+                            and dcis_upper
+                            not in ("PLANNED", "SCHEDULED", "BOOKED", "CONFIRMED")
+                        ):
+                            raw_status = dcis_upper
+                            booking_status = BookingStatus.UNKNOWN
+
+            if not include_canceled and booking_status == BookingStatus.CANCELED:
                 continue
 
             bookings.append(
@@ -1838,11 +2030,7 @@ class PlanetFitnessClient:
                     resource_ids=resource_ids,
                     status=raw_status,
                     booking_status=booking_status,
-                    cancelable=(
-                        bool(item["cancelable"])
-                        if isinstance(item.get("cancelable"), bool)
-                        else None
-                    ),
+                    cancelable=cancelable_val,
                 )
             )
         ordered = tuple(sorted(bookings, key=lambda b: (b.start, b.booking_id)))
@@ -1853,6 +2041,36 @@ class PlanetFitnessClient:
             skipped_records=skipped_records,
             truncated=truncated,
         )
+
+    async def _async_get_calendar_item_detail(
+        self, numeric_id: int
+    ) -> dict[str, Any] | None:
+        """Fetch and cache /nox/v1/calendar/{id} metadata (benefitId, cancelable, calendarItemStatus)."""
+        now = datetime.now(UTC)
+        cached = self._booking_detail_cache.get(numeric_id)
+        if cached is not None and (now - cached[0]) < timedelta(minutes=30):
+            return cached[1]
+        try:
+            detail = await self._request_json(
+                "GET",
+                f"/nox/v1/calendar/{numeric_id}",
+                require_auth=True,
+                allow_404=True,
+            )
+        except PlanetFitnessError:
+            return None
+        if not isinstance(detail, dict) or not detail:
+            return None
+        if detail.get("id") is not None:
+            try:
+                if _positive_id(detail.get("id")) != numeric_id:
+                    return None
+            except ValueError:
+                return None
+        if len(self._booking_detail_cache) >= 256:
+            self._booking_detail_cache.pop(next(iter(self._booking_detail_cache)), None)
+        self._booking_detail_cache[numeric_id] = (now, detail)
+        return detail
 
     async def async_get_bookings(
         self,
