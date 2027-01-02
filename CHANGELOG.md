@@ -2,6 +2,13 @@
 
 Todos los cambios relevantes de este proyecto se documentan en este archivo siguiendo [Versionado Semántico](https://semver.org/lang/es/).
 
+## [0.6.3] — Compatibilidad con el esquema real de reservas activas de Magicline (`/v1/aggregated/calendaritems/current`)
+
+### Correcciones
+- **Identificadores compuestos `<tenant>:<id>` en `Mis reservas` (`api.py`, `services.py`)**: el portal real de Planet Fitness España devuelve `uuid: "<tenant>:<id>"` junto al `id` numérico positivo. `_booking_identifiers` acepta el prefijo de tenant validado y comprueba la coherencia numérica estricta frente a `id`/`calendarItemId` (siguiendo rechazando contradicciones, rutas relativas y valores malformados); `prepare_operation` y `cancel_booking` resuelven tanto el `booking_id` completo como su `numeric_id` unívoco.
+- **Estado real de reservas activas y lista de espera en `calendaritems/current` (`api.py`)**: interpreta de forma *fail-closed* la combinación real del proveedor (`onWaitingList: false` + `participantStatus: "UNSET"`/`"PLANNED"`/`"BOOKED"` → `BOOKED`; `onWaitingList: true` → `WAITING_LIST`; estados cancelados → `CANCELED`), manteniendo `UNKNOWN` cuando faltan todos los indicadores de estado y descartando contradicciones como registros incompletos (`skipped_records`).
+- **Enriquecimiento con caché de `SINGLE` y reconciliación (`api.py`, `reconciliation.py`)**: añade `"single"` a `_APPOINTMENT_TYPES` y enriquece `benefit_id`, `cancelable` y `calendarItemStatus` desde `/nox/v1/calendar/{id}` (con caché acotada en memoria de 30 min) para citas individuales `SINGLE` que omiten `benefitId` en el listado agregado.
+
 ## [0.6.2] — Reservas interactivas confirmadas para servicios `MEMBER_ONLY` sin importe en portal y búsqueda por nombre
 
 ### Correcciones

@@ -15,12 +15,15 @@ from custom_components.planet_fitness_es.api import (
 )
 from custom_components.planet_fitness_es.const import DOMAIN
 from custom_components.planet_fitness_es.models import (
+    BookingOutcome,
     BookingStatus,
     CostClassification,
     PricingInfo,
     opaque_hash,
 )
 from custom_components.planet_fitness_es.reconciliation import (
+    find_matching_booking,
+    outcome_from_booking,
     validate_acknowledged_price,
 )
 
@@ -540,3 +543,140 @@ async def test_member_only_unpriced_interactive_watch_selection(hass):
         assert reply["executed"] is True
         assert reply["watch_id"] == watch["watch_id"]
         assert fake.async_book_single_appointment.await_count == 1
+
+
+async def test_live_magicline_aggregated_single_booking_schema_and_detail_cache():
+    """Real /v1/aggregated/calendaritems/current SINGLE payload parses, enriches, caches, and reconciles."""
+    calls: list[str] = []
+
+    def respond(method, url, **kwargs):
+        calls.append(url)
+        if url.endswith("/whitelabelconfigs/web"):
+            return _FakeResponse(body={"tenantName": "demo-tenant"})
+        if url.endswith("/login"):
+            return _FakeResponse(body={})
+        if url.endswith("/v1/me/info"):
+            return _FakeResponse(body={"id": 13})
+        if "/v1/aggregated/calendaritems/current" in url:
+            return _FakeResponse(
+                body=[
+                    {
+                        "id": 904101,
+                        "name": "PF Cuts Hombre",
+                        "startDateTime": "2030-01-08T20:20:00+01:00[Europe/Madrid]",
+                        "endDateTime": "2030-01-08T20:40:00+01:00[Europe/Madrid]",
+                        "employees": [{"id": 77, "displayedName": "Staff"}],
+                        "studio": {
+                            "id": 8,
+                            "zoneId": "Europe/Madrid",
+                            "name": DEMO_STUDIO_NAME,
+                            "currencyCode": "EUR",
+                        },
+                        "locations": [],
+                        "itemType": "SINGLE",
+                        "onWaitingList": False,
+                        "participantStatus": "UNSET",
+                        "uuid": "demo-tenant:904101",
+                    }
+                ]
+            )
+        if url.endswith("/nox/v1/calendar/904101"):
+            return _FakeResponse(
+                body={
+                    "id": 904101,
+                    "benefitId": 10,
+                    "calendarItemStatus": "PLANNED",
+                    "cancelable": True,
+                    "onWaitingList": False,
+                    "participantStatus": "UNSET",
+                    "itemType": "SINGLE",
+                    "studio": {"id": 8, "name": DEMO_STUDIO_NAME},
+                }
+            )
+        return _FakeResponse(status=404, body={})
+
+    client = PlanetFitnessClient(
+        _make_session(respond),
+        email="user@example.com",
+        password="demo",
+        expected_account_hash=opaque_hash("demo-tenant:uid:13"),
+    )
+    res1 = await client.async_get_bookings_detailed()
+    assert res1.complete is True
+    assert res1.skipped_records == 0
+    assert len(res1.bookings) == 1
+    bk = res1.bookings[0]
+    assert bk.booking_id == "demo-tenant:904101"
+    assert bk.numeric_id == 904101
+    assert bk.item_type == "SINGLE"
+    assert bk.benefit_id == 10
+    assert bk.cancelable is True
+    assert bk.resource_ids == (77,)
+    assert bk.booking_status == BookingStatus.BOOKED
+    assert outcome_from_booking(bk) == (BookingOutcome.CONFIRMED, True)
+
+    # Second fetch reuses bounded detail cache (no second /nox/v1/calendar/904101 call)
+    res2 = await client.async_get_bookings_detailed()
+    assert len(res2.bookings) == 1
+    assert sum(1 for u in calls if u.endswith("/nox/v1/calendar/904101")) == 1
+
+    # Reconciles cleanly against APPOINTMENT writes returning either numeric id or tenant:id uuid
+    for returned_id in ("904101", "demo-tenant:904101"):
+        match = find_matching_booking(
+            res1.bookings,
+            booking_id=returned_id,
+            studio_id=8,
+            benefit_id=10,
+            item_type="APPOINTMENT",
+            title="PF Cuts Hombre",
+            start=bk.start,
+            end=bk.end,
+            resource_ids=(77,),
+        )
+        assert match.status == "matched"
+        assert match.booking == bk
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected_status"),
+    [
+        ({"onWaitingList": True, "participantStatus": "UNSET"}, BookingStatus.WAITING_LIST),
+        ({"onWaitingList": False, "participantStatus": "PENDING"}, BookingStatus.PENDING),
+        ({"onWaitingList": False}, BookingStatus.UNKNOWN),
+        ({"participantStatus": "UNSET"}, BookingStatus.UNKNOWN),
+        ({}, BookingStatus.UNKNOWN),
+    ],
+)
+async def test_aggregated_status_combinations_remain_fail_closed(extra, expected_status):
+    base = {k: v for k, v in _record().items() if k != "status"}
+    client = PlanetFitnessClient(_make_session(None))
+    client._request_json = AsyncMock(return_value=[{**base, **extra}])
+    res = await client.async_get_bookings_detailed()
+    assert res.complete is True
+    assert res.bookings[0].booking_status == expected_status
+
+
+@pytest.mark.parametrize(
+    "bad_change",
+    [
+        {"uuid": "demo-tenant:42"},
+        {"uuid": "demo-tenant:0"},
+        {"uuid": "demo:1:2"},
+        {"uuid": ":41"},
+        {"uuid": "demo:"},
+        {"uuid": "demo:../41"},
+        {"onWaitingList": "false"},
+        {"participantStatus": 123},
+        {"status": "BOOKED", "onWaitingList": True},
+        {"status": "WAITING_LIST", "onWaitingList": False},
+        {"status": "BOOKED", "calendarItemStatus": "CANCELED"},
+    ],
+)
+async def test_contradictory_tenant_uuid_or_aux_status_marks_incomplete(bad_change):
+    client = PlanetFitnessClient(_make_session(None))
+    client._request_json = AsyncMock(return_value=[{**_record(), **bad_change}])
+    res = await client.async_get_bookings_detailed()
+    assert res.complete is False
+    assert res.skipped_records == 1
+    assert res.bookings == ()
+
